@@ -29,6 +29,7 @@ import maxfps;
 import aniso;
 import renderconfig;
 import shadowresolution;
+import shadowfilter;
 import rimlighting;
 import postfx;
 import saturation;
