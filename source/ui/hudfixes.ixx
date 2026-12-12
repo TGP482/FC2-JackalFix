@@ -187,6 +187,20 @@ static constexpr int nMaxAnchorPages = 8;
 static void* pAnchorPages[nMaxAnchorPages] = {};
 static int nAnchorPages = 0;
 
+// HUD elements laid against the authored canvas edges, Hit_Borders' red flash: stretched with the
+// canvas as vanilla does, not given the zone offsets. Keyed by page and translation, which every
+// quad of an element shares, so the small slices follow the long ones. Emptied with the pages.
+struct EdgeElement
+{
+    void* pPage;
+    float fGroupX;
+    float fGroupY;
+};
+
+static constexpr int nMaxEdgeElements = 16;
+static EdgeElement EdgeElements[nMaxEdgeElements] = {};
+static int nEdgeElements = 0;
+
 // Identifying the packages
 
 // MSVC8 std::string: size +0x14, capacity +0x18, buffer inline at +0x04 until capacity >= 16,
@@ -268,6 +282,7 @@ static void* __stdcall GetPackageForPath(void* pPath)
             // A reload hands back different pages.
             pGameplayHudPackages[nHudSlot] = pPackage;
             nAnchorPages = 0;
+            nEdgeElements = 0;
         }
 
         const int nOverlaySlot = PackageSlot(szPath, pszOverlayPackages, nOverlayPackages);
@@ -402,6 +417,8 @@ static float fOverlayRightZone = fOverlayRightZoneMin;
 // Authored sizes double as the backdrop test, so they stay extents.
 static float fAuthoredCanvasWidth = 0.0f;
 static float fAuthoredCanvasHeight = 0.0f;
+static float fAuthoredOriginX = 0.0f;
+static float fAuthoredOriginY = 0.0f;
 static float fBackdropOffsetX = 0.0f;
 static float fBackdropOffsetY = 0.0f;
 static float fBackdropScaleX = 1.0f;
@@ -586,6 +603,8 @@ static void ApplyCanvas(SafetyHookContext& regs)
 
     fAuthoredCanvasWidth = static_cast<float>(authored.nWidth);
     fAuthoredCanvasHeight = static_cast<float>(authored.nHeight);
+    fAuthoredOriginX = static_cast<float>(authored.nOriginX);
+    fAuthoredOriginY = static_cast<float>(authored.nOriginY);
     fBackdropOffsetX = static_cast<float>(authored.nOriginX - fixed.nOriginX);
     fBackdropOffsetY = static_cast<float>(authored.nOriginY - fixed.nOriginY);
     fBackdropScaleX = (authored.nWidth > 0) ? (static_cast<float>(fixed.nWidth) / fAuthoredCanvasWidth) : 1.0f;
@@ -633,6 +652,40 @@ static void Remap(uint8_t* pRender, const ptrdiff_t (&nOffsets)[4], float fOffse
 static bool IsBackdropAxis(float fExtent, float fAuthoredExtent)
 {
     return fAuthoredExtent > 0.0f && fExtent >= fAuthoredExtent;
+}
+
+// A quarter of the canvas on one axis and reaching one of its edges. The ammo block touches the
+// right edge too, but nowhere near that size.
+static constexpr float fEdgeElementMinFraction = 0.25f;
+static constexpr float fEdgeTolerance = 2.0f;
+
+static bool IsEdgeQuad(float fLeft, float fRight, float fTop, float fBottom)
+{
+    const bool bLarge = fRight - fLeft >= fAuthoredCanvasWidth * fEdgeElementMinFraction
+        || fBottom - fTop >= fAuthoredCanvasHeight * fEdgeElementMinFraction;
+
+    return bLarge
+        && (fLeft <= -fAuthoredOriginX + fEdgeTolerance
+            || fRight >= fAuthoredCanvasWidth - fAuthoredOriginX - fEdgeTolerance
+            || fTop <= -fAuthoredOriginY + fEdgeTolerance
+            || fBottom >= fAuthoredCanvasHeight - fAuthoredOriginY - fEdgeTolerance);
+}
+
+static bool IsEdgeElement(float fGroupX, float fGroupY, float fLeft, float fRight, float fTop, float fBottom)
+{
+    for (int i = 0; i < nEdgeElements; i++)
+    {
+        const auto& element = EdgeElements[i];
+        if (element.pPage == pCurrentPage && element.fGroupX == fGroupX && element.fGroupY == fGroupY)
+            return true;
+    }
+
+    if (!IsEdgeQuad(fLeft, fRight, fTop, fBottom))
+        return false;
+
+    if (nEdgeElements < nMaxEdgeElements)
+        EdgeElements[nEdgeElements++] = { pCurrentPage, fGroupX, fGroupY };
+    return true;
 }
 
 // 0x105FAD67, between the last vertex write and the divide. ESI is magma::Render.
@@ -690,6 +743,13 @@ static void ShiftQuad(SafetyHookContext& regs)
             Remap(pRender, nRenderVertexX, fBackdropOffsetX, fBackdropScaleX);
         if (bBackdropY)
             Remap(pRender, nRenderVertexY, fBackdropOffsetY, fBackdropScaleY);
+        return;
+    }
+
+    if (bGameplayHudPage && IsEdgeElement(fGroupX, fGroupY, fLeft, fRight, fTop, fBottom))
+    {
+        Remap(pRender, nRenderVertexX, fBackdropOffsetX, fBackdropScaleX);
+        Remap(pRender, nRenderVertexY, fBackdropOffsetY, fBackdropScaleY);
         return;
     }
 
