@@ -10,7 +10,7 @@ import dunia;
 import logging;
 import settings;
 
-static std::atomic<bool> bRemoveSprintAimBlur{ false };
+static std::atomic<bool> bSprintAimBlur{ true };
 
 // CScenePostFx::Render: __thiscall with four stack arguments, callee cleanup, so __fastcall
 // matches. Returning 0 is the chain's "nothing drawn", and it keeps the source.
@@ -19,7 +19,7 @@ static SafetyHookInline BlurPassHook{};
 static uint8_t __fastcall BlurPass(void* pPass, void* pEdx, void* pFrame, void* pScene,
     void* pSource, void* pTarget)
 {
-    if (bRemoveSprintAimBlur.load(std::memory_order_relaxed))
+    if (!bSprintAimBlur.load(std::memory_order_relaxed))
         return 0;
 
     return BlurPassHook.fastcall<uint8_t>(pPass, pEdx, pFrame, pScene, pSource, pTarget);
@@ -45,7 +45,7 @@ public:
             // Installed unconditionally so the toggle flips live.
             BlurPassHook = safetyhook::create_inline(pBlur, BlurPass);
 
-            BindBool(bRemoveSprintAimBlur, PREF_NOSPRINTAIMBLUR);
+            BindBool(bSprintAimBlur, PREF_SPRINTAIMBLUR);
         };
     }
 } PostFx;

@@ -39,8 +39,8 @@ export enum Pref
     PREF_PAUSEONFOCUSLOSS,
     PREF_MAXFRAMERATE,
     PREF_ANISOTROPICFILTERING,
-    PREF_NORIMLIGHTING,
-    PREF_NOSPRINTAIMBLUR,
+    PREF_RIMLIGHTING,
+    PREF_SPRINTAIMBLUR,
     PREF_SATURATION,
     PREF_VOLUMETRICFOG,
     PREF_VOLUMETRICCLOUDS,
@@ -57,8 +57,8 @@ export enum Pref
     PREF_UTILISATION,
     PREF_LIMITEDSAVING,
     PREF_CONSOLEAUTOSAVES,
-    PREF_NOBLINKINGITEMS,
-    PREF_NOHITINDICATOR,
+    PREF_BLINKINGITEMS,
+    PREF_HITINDICATORS,
     PREF_HUDFADEOUT,
     PREF_PREDECESSORTAPES,
     PREF_MACHETES,
@@ -157,8 +157,8 @@ private:
     {
         mPrefs[PREF_UTILISATION] = ReadInt(iniReader, "Graphics", "ImprovedUtilisation", 1, 0, 1);
         mPrefs[PREF_ANISOTROPICFILTERING] = ReadInt(iniReader, "Graphics", "AnisotropicFiltering", 16, 0, 16);
-        mPrefs[PREF_NORIMLIGHTING] = ReadInt(iniReader, "Graphics", "NoRimLighting", 0, 0, 1);
-        mPrefs[PREF_NOSPRINTAIMBLUR] = ReadInt(iniReader, "Graphics", "NoSprintAimBlur", 0, 0, 1);
+        mPrefs[PREF_RIMLIGHTING] = ReadInt(iniReader, "Graphics", "RimLighting", 1, 0, 1);
+        mPrefs[PREF_SPRINTAIMBLUR] = ReadInt(iniReader, "Graphics", "SprintAimBlur", 1, 0, 1);
         mPrefs[PREF_SATURATION] = std::clamp(iniReader.ReadFloat("Graphics", "Saturation", 0.5f), 0.0f, 4.0f);
         mPrefs[PREF_VOLUMETRICFOG] = ReadInt(iniReader, "Graphics", "VolumetricFog", 0, 0, 1);
         mPrefs[PREF_VOLUMETRICCLOUDS] = ReadInt(iniReader, "Graphics", "VolumetricClouds", 0, 0, 1);
@@ -174,13 +174,13 @@ private:
 
     static void ReadGameplay(CIniReader& iniReader)
     {
-        mPrefs[PREF_MOUSESPEEDCAP] = ReadInt(iniReader, "Gameplay", "RemoveMouseSpeedCap", 1, 0, 1);
+        mPrefs[PREF_MOUSESPEEDCAP] = ReadInt(iniReader, "Gameplay", "MouseSpeedCap", 0, 0, 1);
         mPrefs[PREF_AIMTOGGLE] = ReadInt(iniReader, "Gameplay", "AimToggle", 0, 0, 1);
         mPrefs[PREF_SPRINTTOGGLE] = ReadInt(iniReader, "Gameplay", "SprintToggle", 0, 0, 1);
         mPrefs[PREF_LIMITEDSAVING] = ReadInt(iniReader, "Gameplay", "LimitedSaving", 0, 0, 1);
         mPrefs[PREF_CONSOLEAUTOSAVES] = ReadInt(iniReader, "Gameplay", "ConsoleAutosaves", 1, 0, 1);
-        mPrefs[PREF_NOBLINKINGITEMS] = ReadInt(iniReader, "Gameplay", "NoBlinkingItems", 0, 0, 1);
-        mPrefs[PREF_NOHITINDICATOR] = ReadInt(iniReader, "Gameplay", "NoHitIndicator", 0, 0, 1);
+        mPrefs[PREF_BLINKINGITEMS] = ReadInt(iniReader, "Gameplay", "BlinkingItems", 1, 0, 1);
+        mPrefs[PREF_HITINDICATORS] = ReadInt(iniReader, "Gameplay", "HitIndicators", 1, 0, 1);
         mPrefs[PREF_CUSTOMBINDS] = ReadInt(iniReader, "Gameplay", "CustomBinds", 1, 0, 1);
 
         // -2 never shows the HUD, -1 never fades it, 0 keeps the game's own delay, above that seconds.
@@ -359,8 +359,11 @@ void BindFloat(T& target, Pref pref)
     ApplyAndWatch([&target, pref]() { target = JackalFixSettings.GetFloat(pref); });
 }
 
-// Byte patch written while the setting is on, restored while it is off.
-export void BindPatch(raw_mem& patch, Pref pref)
+// Byte patch written while the setting matches bPatchWhenOn, restored otherwise.
+export void BindPatch(raw_mem& patch, Pref pref, bool bPatchWhenOn = true)
 {
-    ApplyAndWatch([&patch, pref]() { patch.Set(JackalFixSettings.GetInt(pref) != 0); });
+    ApplyAndWatch([&patch, pref, bPatchWhenOn]()
+    {
+        patch.Set((JackalFixSettings.GetInt(pref) != 0) == bPatchWhenOn);
+    });
 }

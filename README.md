@@ -42,8 +42,8 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 </div>
 
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures instead of using the game's inconsistent defaults.
-- **No Rim Lighting** - Removes the rim lighting glow on the edges of characters, mainly visible at night.
-- **No Sprint And Aim Blur** - Removes the screen blur while sprinting and while aiming down sights.
+- **Rim Lighting** - Toggles the rim lighting glow on the edges of characters, mainly visible at night.
+- **Sprint And Aim Blur** - Toggles the screen blur while sprinting and while aiming down sights.
 - **Saturation** - Adjust the saturation levels from the game's 0.5 default, range: 0.0 - 1.0.
 - **Volumetric Fog** - Adds volumetric height fog lit by the sun and moon, following the game's fog, weather and day and night cycle.
 - **Volumetric Clouds** - Adds ray marched volumetric clouds.
@@ -66,7 +66,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Beyond Ultra Terrain** - Increases past the Ultra High terrain values: (0) default, (1) 2x, (2) 4x, (3) max draw distance.
 
 ### Gameplay
-- **Remove Mouse Speed Cap** - Removes the engine's mouse movement speed limit.
+- **Mouse Speed Cap** - Toggles the engine's mouse movement speed limit.
 - **Mouse Look Sensitivity** - Adjusts mouse look sensitivity beyond the in-game slider.
 - **Sprint Turn Modifier** - Controls how much horizontal look speed is reduced while sprinting.
 - **Aim Toggle** - Toggles aiming down sights with a tap instead of requiring the button to be held.
@@ -75,8 +75,8 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Console Autosaves** - Displays the save box after mission completion, matching the console versions.
 <img width="400" height="224" alt="ConsoleAutosave" src="https://github.com/user-attachments/assets/0be95623-8b88-4a51-b09b-c5683d450228" />
 
-- **No Blinking Items** - Prevents weapons, ammo, health boxes, diamond cases, beds, and other interactables from flashing.
-- **No Hit Indicator** - Disables the directional hit indicators.
+- **Blinking Items** - Toggles the flashing on weapons, ammo, health boxes, diamond cases, beds, and other interactables.
+- **Hit Indicators** - Toggles the directional hit indicators.
 - **Custom Binds** - Adds Inspect Weapon, Holster Weapon, Walk and Look Back binds to the Controls page. Hold reload to inspect, hold a weapon switch button to holster on controller.
 - **HUD Fade Out** - Sets how many seconds the health, ammo and equipment counters stay up before fading out, or keeps them always visible, or always hidden.
 
@@ -139,7 +139,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Machetes Unlock** - Unlocks the Primitive and Homemade machete skins, which were originally bonus content available through Ubisoft's servers.
 
 ### General
-- **Skip Intro** - Skips the Ubisoft, Dunia, and rating screens.
+- **Skip Intros** - Skips the Ubisoft, Dunia, and rating screens.
 - **Skip Title Screen** - Skips the "Press any key" title screen and boots straight to the main menu.
 - **Skip Tutorials** - Skips tutorial messages: (0) default, (1) the pop-ups that interrupt gameplay, (2) also the floating on-screen hints
 - **CPU Affinity** - Limits the game to the first logical processor (may improve performance on systems with many CPU cores).

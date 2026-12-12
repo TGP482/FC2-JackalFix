@@ -371,7 +371,7 @@ static const wchar_t* const MaxFrameRateLabels[]{ L"30Hz", L"60Hz", L"75Hz", L"9
                                                   L"165Hz", L"240Hz", L"360Hz", L"Screen Refresh", L"Unlocked" };
 
 static const int     AnisotropyValues[]{ 0, 2, 4, 8, 16 };
-static const wchar_t* const AnisotropyLabels[]{ L"Game default", L"2x", L"4x", L"8x", L"16x" };
+static const wchar_t* const AnisotropyLabels[]{ L"Default", L"2x", L"4x", L"8x", L"16x" };
 
 static const int     BeyondUltraValues[]{ 0, 1, 2, 3 };
 static const wchar_t* const BeyondUltraLabels[]{ L"Default", L"2x", L"4x", L"Max draw distance" };
@@ -423,8 +423,8 @@ static const MenuRow GraphicsRows[]
     Boolean(L"Improved Utilisation", PREF_UTILISATION, "Graphics", "ImprovedUtilisation"),
     Enumeration(L"Anisotropic Filtering", PREF_ANISOTROPICFILTERING, "Graphics", "AnisotropicFiltering",
                 AnisotropyValues, AnisotropyLabels),
-    Boolean(L"No Rim Lighting", PREF_NORIMLIGHTING, "Graphics", "NoRimLighting"),
-    Boolean(L"No Sprint And Aim Blur", PREF_NOSPRINTAIMBLUR, "Graphics", "NoSprintAimBlur"),
+    Boolean(L"Rim Lighting", PREF_RIMLIGHTING, "Graphics", "RimLighting"),
+    Boolean(L"Sprint And Aim Blur", PREF_SPRINTAIMBLUR, "Graphics", "SprintAimBlur"),
     Range  (L"Saturation", PREF_SATURATION, "Graphics", "Saturation", VALUE_FLOAT, 0, 100, 5, 100.0f, L"%.2f"),
     Boolean(L"Volumetric Fog", PREF_VOLUMETRICFOG, "Graphics", "VolumetricFog"),
     Boolean(L"Volumetric Clouds", PREF_VOLUMETRICCLOUDS, "Graphics", "VolumetricClouds"),
@@ -441,7 +441,7 @@ static const MenuRow BeyondUltraRows[]
 static const MenuRow GameplayRows[]
 {
     Heading(L"GAMEPLAY"),
-    Boolean(L"Remove Mouse Speed Cap", PREF_MOUSESPEEDCAP, "Gameplay", "RemoveMouseSpeedCap"),
+    Boolean(L"Mouse Speed Cap", PREF_MOUSESPEEDCAP, "Gameplay", "MouseSpeedCap"),
     Range  (L"Mouse Look Sensitivity", PREF_MOUSELOOKSENSITIVITY, "Gameplay", "MouseLookSensitivity",
             VALUE_FLOAT, 10, 500, 10, 100.0f, L"%.1f"),
     BooleanFloat(L"Sprint Turn Modifier", PREF_SPRINTTURNMODIFIER, "Gameplay", "SprintTurnModifier"),
@@ -449,8 +449,8 @@ static const MenuRow GameplayRows[]
     Boolean(L"Sprint Toggle",     PREF_SPRINTTOGGLE,     "Gameplay", "SprintToggle"),
     Boolean(L"Limited Saving",    PREF_LIMITEDSAVING,    "Gameplay", "LimitedSaving"),
     Boolean(L"Console Autosaves", PREF_CONSOLEAUTOSAVES, "Gameplay", "ConsoleAutosaves"),
-    Boolean(L"No Blinking Items", PREF_NOBLINKINGITEMS,  "Gameplay", "NoBlinkingItems"),
-    Boolean(L"No Hit Indicator",  PREF_NOHITINDICATOR,   "Gameplay", "NoHitIndicator"),
+    Boolean(L"Blinking Items",    PREF_BLINKINGITEMS,    "Gameplay", "BlinkingItems"),
+    Boolean(L"Hit Indicators",    PREF_HITINDICATORS,    "Gameplay", "HitIndicators"),
     Boolean(L"Custom Binds",      PREF_CUSTOMBINDS,      "Gameplay", "CustomBinds"),
     Enumeration(L"HUD Fade Out", PREF_HUDFADEOUT, "Gameplay", "HudFadeOut", HudFadeOutValues, HudFadeOutLabels),
 };
@@ -461,11 +461,11 @@ static const MenuRow FieldOfViewRows[]
     Heading(L"FIELD OF VIEW"),
     Range(L"Field of View",     PREF_FIELDOFVIEW,          "FieldOfView", "FieldOfView",
           VALUE_FLOAT, 4500, 14000, 100, 100.0f, L"%g"),
-    Range(L"Viewmodel FOV",     PREF_VIEWMODELFIELDOFVIEW, "FieldOfView", "ViewmodelFieldOfView",
+    Range(L"Viewmodel Field of View", PREF_VIEWMODELFIELDOFVIEW, "FieldOfView", "ViewmodelFieldOfView",
           VALUE_FLOAT, 4500, 14000, 100, 100.0f, L"%g"),
-    Range(L"Ironsight FOV",     PREF_IRONSIGHTFIELDOFVIEW, "FieldOfView", "IronsightFieldOfView",
+    Range(L"Ironsight Field of View", PREF_IRONSIGHTFIELDOFVIEW, "FieldOfView", "IronsightFieldOfView",
           VALUE_FLOAT, 2000, 14000, 100, 100.0f, L"%g"),
-    Range(L"Vehicle FOV",       PREF_VEHICLEFIELDOFVIEW,   "FieldOfView", "VehicleFieldOfView",
+    Range(L"Vehicle Field of View",   PREF_VEHICLEFIELDOFVIEW,   "FieldOfView", "VehicleFieldOfView",
           VALUE_FLOAT, 4500, 14000, 100, 100.0f, L"%g"),
 };
 
@@ -490,7 +490,7 @@ static const MenuRow ContentRows[]
 static const MenuRow GeneralRows[]
 {
     Heading(L"GENERAL"),
-    Boolean    (L"Skip Intro",            PREF_SKIPINTRO,           "General", "SkipIntro"),
+    Boolean    (L"Skip Intros",           PREF_SKIPINTRO,           "General", "SkipIntro"),
     Boolean    (L"Skip Title Screen",     PREF_SKIPTITLESCREEN,     "General", "SkipTitleScreen"),
     Enumeration(L"Skip Tutorials",        PREF_SKIPTUTORIALS,       "General", "SkipTutorials", SkipTutorialsValues, SkipTutorialsLabels),
     Enumeration(L"CPU Affinity",          PREF_CPUAFFINITY,         "General", "CpuAffinity",   CpuAffinityValues, CpuAffinityLabels),
@@ -645,8 +645,8 @@ static const PrefDefault PrefDefaults[]
     { PREF_FPSCOUNTER,              0   },
 
     { PREF_ANISOTROPICFILTERING,    16  },
-    { PREF_NORIMLIGHTING,           0   },
-    { PREF_NOSPRINTAIMBLUR,         0   },
+    { PREF_RIMLIGHTING,             1   },
+    { PREF_SPRINTAIMBLUR,           1   },
     { PREF_SATURATION,              50  }, // 0.50
     { PREF_VOLUMETRICFOG,           0   },
     { PREF_VOLUMETRICCLOUDS,        0   },
@@ -655,15 +655,15 @@ static const PrefDefault PrefDefaults[]
     { PREF_BEYONDULTRASHADOWS,      0   },
     { PREF_BEYONDULTRATERRAIN,      0   },
 
-    { PREF_MOUSESPEEDCAP,           1   },
+    { PREF_MOUSESPEEDCAP,           0   },
     { PREF_MOUSELOOKSENSITIVITY,    100 }, // 1.00
     { PREF_SPRINTTURNMODIFIER,      0   },
     { PREF_AIMTOGGLE,               1   },
     { PREF_SPRINTTOGGLE,            1   },
     { PREF_LIMITEDSAVING,           0   },
     { PREF_CONSOLEAUTOSAVES,        1   },
-    { PREF_NOBLINKINGITEMS,         0   },
-    { PREF_NOHITINDICATOR,          0   },
+    { PREF_BLINKINGITEMS,           1   },
+    { PREF_HITINDICATORS,           1   },
     { PREF_CUSTOMBINDS,             1   },
 
     { PREF_FIELDOFVIEW,             9131 }, // 91.31

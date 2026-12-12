@@ -11,7 +11,7 @@ import dunia;
 import settings;
 
 // Installed either way and consulted by the hooks, so the ini is live.
-static bool bNoBlinkingItems = false;
+static bool bBlinkingItems = true;
 
 // Marker archetype slots at this+0x10, stride 0x1C: 5 archBlink, 6 archBlinkCompass,
 // 9 archBlinkCompassVehicle. Left unset, the marker draws its steady icon only.
@@ -56,14 +56,14 @@ static bool IsBlinkArchetypeProperty(const char* name)
 // On the CMP, after the slot is loaded into EAX.
 static void MarkerSetArchetype(SafetyHookContext& regs)
 {
-    if (bNoBlinkingItems && IsBlinkSlot(regs.eax))
+    if (!bBlinkingItems && IsBlinkSlot(regs.eax))
         regs.eax = nOutOfRangeSlot;
 }
 
 // At the function entry nothing is pushed yet, so jumping straight to its own RET 8 is safe.
 static void SkipBlinkVisit(SafetyHookContext& regs, uintptr_t nReturn)
 {
-    if (!bNoBlinkingItems)
+    if (bBlinkingItems)
         return;
 
     if (!IsBlinkArchetypeProperty(*reinterpret_cast<const char**>(regs.ecx + nPropertyName)))
@@ -90,14 +90,14 @@ static void InstallHighlightPatches()
     if (auto* pGate = dunia_find("8B 44 24 40 8B 4C 24 44 8B 54 24 18 89 43 10 89 4B 14 F6 82 9C 00 00 00 04 0F 84", 24))
     {
         static raw_mem fnItemHighlight(pGate, { 0x00 });
-        BindPatch(fnItemHighlight, PREF_NOBLINKINGITEMS);
+        BindPatch(fnItemHighlight, PREF_BLINKINGITEMS, false);
     }
 
     // Instanced pass: item in ECX, effect spilled at +30/+34.
     if (auto* pGate = dunia_find("8B 54 24 30 8B 44 24 34 8B 4C 24 18 89 53 10 89 43 14 F6 81 9C 00 00 00 04 0F 84", 24))
     {
         static raw_mem fnItemHighlightInstanced(pGate, { 0x00 });
-        BindPatch(fnItemHighlightInstanced, PREF_NOBLINKINGITEMS);
+        BindPatch(fnItemHighlightInstanced, PREF_BLINKINGITEMS, false);
     }
 }
 
@@ -129,7 +129,7 @@ public:
     {
         JackalFix::onDuniaInitEvent() += []()
         {
-            BindBool(bNoBlinkingItems, PREF_NOBLINKINGITEMS);
+            BindBool(bBlinkingItems, PREF_BLINKINGITEMS);
 
             InstallHighlightPatches();
 

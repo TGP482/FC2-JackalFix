@@ -13,7 +13,7 @@ import settings;
 static constexpr uintptr_t nLoopHeadOffset = 14;
 static constexpr uintptr_t nHitBordersOffset = 0x75;
 
-static std::atomic<bool> bNoHitIndicator{ false };
+static std::atomic<bool> bHitIndicators{ true };
 
 static uintptr_t nHitBordersReturn = 0;
 static SafetyHookMid PlayerDamagedHook{};
@@ -21,7 +21,7 @@ static SafetyHookMid PlayerDamagedHook{};
 // Jumps to the loop's exhausted path, so the refcount release still runs.
 static void SkipHitBorders(SafetyHookContext& regs)
 {
-    if (bNoHitIndicator.load(std::memory_order_relaxed))
+    if (!bHitIndicators.load(std::memory_order_relaxed))
         regs.eip = nHitBordersReturn;
 }
 
@@ -42,7 +42,7 @@ public:
             // Installed either way so the toggle flips live.
             PlayerDamagedHook = safetyhook::create_mid(pattern.get_first(nLoopHeadOffset), SkipHitBorders);
 
-            BindBool(bNoHitIndicator, PREF_NOHITINDICATOR);
+            BindBool(bHitIndicators, PREF_HITINDICATORS);
         };
     }
 } HitIndicator;

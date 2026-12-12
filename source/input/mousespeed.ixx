@@ -12,7 +12,7 @@ import settings;
 static constexpr float fNoCap = 1000000.0f;
 static constexpr uint32_t nMouseFilterId = 0xDE7832DA; // filter+0x04, written by the ctor
 
-static bool bRemoveMouseSpeedCap = true;
+static bool bMouseSpeedCap = false;
 
 class MouseSpeed
 {
@@ -28,14 +28,14 @@ public:
 
             static auto MouseSpeedCapHook = safetyhook::create_mid(pMaxOutput, [](SafetyHookContext& regs)
             {
-                if (!bRemoveMouseSpeedCap || *(uint32_t*)(regs.edi + 4) != nMouseFilterId)
+                if (bMouseSpeedCap || *(uint32_t*)(regs.edi + 4) != nMouseFilterId)
                     return;
 
                 if (regs.xmm1.f32[0] < fNoCap)
                     regs.xmm1.f32[0] = fNoCap;
             });
 
-            BindBool(bRemoveMouseSpeedCap, PREF_MOUSESPEEDCAP);
+            BindBool(bMouseSpeedCap, PREF_MOUSESPEEDCAP);
         };
     }
 } MouseSpeed;
