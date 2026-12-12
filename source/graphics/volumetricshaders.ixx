@@ -35,8 +35,9 @@ export enum VolRegister : size_t
     nVolRegisters,
 };
 
-// One source for both renderers: SM4 is compiled with backwards compatibility, so sampler2D and
-// tex2Dlod bind texture and sampler N together, matching SM3's sN.
+// One source for both renderers. SM4 declares its textures and samplers by register: with backwards
+// compatibility the compiler packs sampler2D textures into t0, t1, t2 in use order, so a skipped
+// sampler register moved every texture after it.
 export constexpr const char* szVolumetricShaders = R"(
 #ifdef SM4
 #define TARGET SV_Target
@@ -54,7 +55,8 @@ export constexpr const char* szVolumetricShaders = R"(
 
 #ifdef VERTEX
 #ifdef SM4
-void FullscreenVS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0)
+// uv first: the pixel shaders take only TEXCOORD0, and SM4 links outputs to inputs in order.
+void FullscreenVS(uint id : SV_VertexID, out float2 uv : TEXCOORD0, out float4 pos : SV_Position)
 {
     uv = float2((id << 1) & 2, id & 2);
     pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
@@ -97,8 +99,14 @@ float4 g_CloudGrowth REG(23); // cloud z through the noise for the shapes, their
 float4 g_DepthProj REG(24);  // depth buffer value = (d * x + y) / (d * z) at view depth d
 END_CONSTANTS
 
+#ifdef SM4
+Texture2D g_DepthTex : register(t0);
+Texture2D g_Input : register(t1);
+SamplerState g_Clamp : register(s0);
+#else
 sampler2D g_DepthTex : register(s0);
 sampler2D g_Input : register(s1);
+#endif
 
 static const float kFogReach = 250.0;
 static const int kFogSteps = 16;
@@ -107,7 +115,11 @@ static const int kFogSteps = 16;
 static const float kFogDensity = 0.6;
 static const float kSunScatter = 0.15;
 
+#ifdef SM4
+float4 Fetch(Texture2D t, float2 uv) { return t.SampleLevel(g_Clamp, uv, 0.0); }
+#else
 float4 Fetch(sampler2D s, float2 uv) { return tex2Dlod(s, float4(uv, 0.0, 0.0)); }
+#endif
 
 float SceneDepth(float2 uv)
 {
@@ -259,7 +271,13 @@ static const float kHaze = 0.15;
 static const float kLow = 0.15;  // rise along the ray where clouds reach full strength
 static const int kSteps = 40;
 
-sampler3D g_Noise : register(s3);  // perlin worley, worley octaves from 4, 8 and 16 cells
+// Perlin worley, worley octaves from 4, 8 and 16 cells.
+#ifdef SM4
+Texture3D g_Noise : register(t3);
+SamplerState g_Wrap : register(s3);
+#else
+sampler3D g_Noise : register(s3);
+#endif
 
 float Remap(float v, float a, float b, float c, float d) { return c + (v - a) * (d - c) / (b - a); }
 bool Finite(float4 v) { return all(v == v) && all(abs(v) < 1e30); }
@@ -282,7 +300,11 @@ float2 LayerHit(float3 dir)
 #endif
 
 #ifdef CLOUD_MARCH
+#ifdef SM4
+float4 Noise3(float3 p) { return g_Noise.SampleLevel(g_Wrap, p, 0.0); }
+#else
 float4 Noise3(float3 p) { return tex3Dlod(g_Noise, float4(p, 0.0)); }
+#endif
 
 // Clouded share of the sky at cloud xy, up to 0.6; g_CloudLight.w scales it by the weather.
 float Coverage(float2 xy)

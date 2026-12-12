@@ -10,7 +10,6 @@ export module volumetrics;
 
 import common;
 import dunia;
-import logging;
 import settings;
 import volumetricclouds;
 import volumetricdevice;
@@ -169,7 +168,8 @@ static Float4 DepthUnpack(uintptr_t nProvider, bool bPacked, float fFar)
 }
 
 // Depth buffer value at view depth d: (d * x + y) / (d * z). The provider may hold the matrix
-// transposed, so the offset is whichever off diagonal entry is not the unit w term.
+// transposed, so the offset is whichever off diagonal entry is not the unit w term. The camera looks
+// down -z (w term -1), so view z is -d there.
 static Float4 DepthProjection(uintptr_t nProvider)
 {
     const auto* pMatrix = reinterpret_cast<const float*>(nProvider + nProjectionMatrix);
@@ -177,7 +177,8 @@ static Float4 DepthProjection(uintptr_t nProvider)
     float fOffset = pMatrix[nZOffset];
     if (std::fabs(std::fabs(fW) - 1.0f) > 1e-3f)
         std::swap(fW, fOffset);
-    return { pMatrix[nZScale], fOffset, fW, 0.0f };
+    const float fSign = fW < 0.0f ? -1.0f : 1.0f;
+    return { pMatrix[nZScale] * fSign, fOffset, fW * fSign, 0.0f };
 }
 
 // False while the camera is not set up.
@@ -240,15 +241,7 @@ static void RenderVolumetrics(uintptr_t nPass)
     if (!bFog && !bClouds)
         return;
 
-    static bool bLastWorld = false;
-    const bool bWorld = dunia_world_loaded();
-    if (bWorld != bLastWorld)
-    {
-        LogInfo("Volumetrics: world {}", bWorld ? "loaded" : "unloaded");
-        bLastWorld = bWorld;
-    }
-
-    if (!bWorld)
+    if (!dunia_world_loaded())
         return;
 
     auto* pDevice = ActiveDevice();
