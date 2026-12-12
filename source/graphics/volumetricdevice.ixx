@@ -31,6 +31,7 @@ export enum class VolShader : uint32_t
     FogMarch,
     FogBlur,
     FogComposite,
+    FogWater,
     CloudMarch,
     CloudComposite,
     Count,
@@ -40,6 +41,8 @@ export enum class VolBlend : uint32_t
 {
     Replace,
     Over,
+    // Over, only where the engine's depth buffer holds something nearer than the shader's depth.
+    OverNearer,
 };
 
 // eOutput None draws into the scene. s0 is always the resolved depth.
@@ -138,6 +141,7 @@ static constexpr std::array<const char*, static_cast<size_t>(VolShader::Count)> 
     "FOG_MARCH",
     "FOG_BLUR",
     "FOG_COMPOSITE",
+    "FOG_WATER",
     "CLOUD_MARCH",
     "CLOUD_COMPOSITE",
 };
@@ -373,14 +377,21 @@ class Device final : public VolumetricDevice
         pDevice->SetFVF(D3DFVF_XYZ);
     }
 
-    void SetBlend(VolBlend eBlend)
+    void SetBlendAndDepth(VolBlend eBlend)
     {
         if (eBlend == VolBlend::Replace)
         {
+            pDevice->SetDepthStencilSurface(nullptr);
+            pDevice->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
             pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
             pDevice->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
             return;
         }
+
+        const bool bNearer = eBlend == VolBlend::OverNearer;
+        pDevice->SetDepthStencilSurface(bNearer ? pSavedDepthStencil : nullptr);
+        pDevice->SetRenderState(D3DRS_ZENABLE, bNearer ? D3DZB_TRUE : D3DZB_FALSE);
+        pDevice->SetRenderState(D3DRS_ZFUNC, D3DCMP_GREATER);
 
         // dest * a + src, the scene's alpha left alone.
         pDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -488,9 +499,12 @@ public:
 
     void Draw(const VolDraw& draw, const VolConstants& constants) override
     {
+        if (draw.eBlend == VolBlend::OverNearer && !pSavedDepthStencil)
+            return;
+
         VolSize size{};
         SetOutput(draw.eOutput, size);
-        SetBlend(draw.eBlend);
+        SetBlendAndDepth(draw.eBlend);
 
         pDevice->SetTexture(0, pDepth);
         auto* pInput = draw.eInput == VolTexture::None ? nullptr : Targets[static_cast<size_t>(draw.eInput)].pTex;
@@ -699,6 +713,7 @@ class Device final : public VolumetricDevice
     ID3D10BlendState* pBlendReplace = nullptr;
     ID3D10BlendState* pBlendOver = nullptr;
     ID3D10DepthStencilState* pNoDepth = nullptr;
+    ID3D10DepthStencilState* pDepthNearer = nullptr;
     ID3D10RasterizerState* pRasterizer = nullptr;
     ID3D10SamplerState* pPoint = nullptr;
     ID3D10SamplerState* pLinearWrap = nullptr;
@@ -749,6 +764,10 @@ class Device final : public VolumetricDevice
     bool CreateFixedStates()
     {
         D3D10_DEPTH_STENCIL_DESC depth{};
+        D3D10_DEPTH_STENCIL_DESC nearer{};
+        nearer.DepthEnable = TRUE;
+        nearer.DepthWriteMask = D3D10_DEPTH_WRITE_MASK_ZERO;
+        nearer.DepthFunc = D3D10_COMPARISON_GREATER;
         D3D10_RASTERIZER_DESC raster{};
         raster.FillMode = D3D10_FILL_SOLID;
         raster.CullMode = D3D10_CULL_NONE;
@@ -774,6 +793,7 @@ class Device final : public VolumetricDevice
         buffer.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
 
         return SUCCEEDED(pDevice->CreateDepthStencilState(&depth, &pNoDepth)) &&
+               SUCCEEDED(pDevice->CreateDepthStencilState(&nearer, &pDepthNearer)) &&
                SUCCEEDED(pDevice->CreateRasterizerState(&raster, &pRasterizer)) &&
                SUCCEEDED(pDevice->CreateSamplerState(&sampler, &pPoint)) &&
                SUCCEEDED(pDevice->CreateSamplerState(&wrap, &pLinearWrap)) &&
@@ -855,7 +875,7 @@ class Device final : public VolumetricDevice
         pDevice->PSSetSamplers(0, nSavedSlots, pSamplers);
     }
 
-    VolSize SetOutput(VolTexture eOutput)
+    VolSize SetOutput(VolTexture eOutput, ID3D10DepthStencilView* pDepthStencil)
     {
         auto* pTarget = pScene;
         auto size = SceneSize();
@@ -866,7 +886,7 @@ class Device final : public VolumetricDevice
             size = target.size;
         }
 
-        pDevice->OMSetRenderTargets(1, &pTarget, nullptr);
+        pDevice->OMSetRenderTargets(1, &pTarget, pDepthStencil);
         const D3D10_VIEWPORT viewport = { 0, 0, size.w, size.h, 0.0f, 1.0f };
         pDevice->RSSetViewports(1, &viewport);
         return size;
@@ -953,10 +973,16 @@ public:
 
     void Draw(const VolDraw& draw, const VolConstants& constants) override
     {
+        const bool bNearer = draw.eBlend == VolBlend::OverNearer;
+        if (bNearer && !Saved.pDepthStencil)
+            return;
+
         UnbindResources();
-        SetOutput(draw.eOutput);
+        SetOutput(draw.eOutput, bNearer ? Saved.pDepthStencil : nullptr);
+        pDevice->OMSetDepthStencilState(bNearer ? pDepthNearer : pNoDepth, 0);
         const float fFactor[4]{};
-        pDevice->OMSetBlendState(draw.eBlend == VolBlend::Over ? pBlendOver : pBlendReplace, fFactor, 0xFFFFFFFF);
+        auto* pBlend = draw.eBlend == VolBlend::Replace ? pBlendReplace : pBlendOver;
+        pDevice->OMSetBlendState(pBlend, fFactor, 0xFFFFFFFF);
 
         UploadConstants(constants);
         auto* pInput = draw.eInput == VolTexture::None ? nullptr : Targets[static_cast<size_t>(draw.eInput)].pSrv;
@@ -979,6 +1005,7 @@ public:
         SafeRelease(pPoint);
         SafeRelease(pRasterizer);
         SafeRelease(pNoDepth);
+        SafeRelease(pDepthNearer);
         SafeRelease(pBlendOver);
         SafeRelease(pBlendReplace);
         SafeRelease(pVertexShader);

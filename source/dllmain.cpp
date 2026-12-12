@@ -52,6 +52,7 @@ import truck;
 import dlcvehiclecolors;
 import entitylibrary;
 import glassdecals;
+import grassdepthpass;
 import fpsfixes;
 import guiduplicates;
 import hudfixes;

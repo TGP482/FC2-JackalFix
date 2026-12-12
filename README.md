@@ -104,6 +104,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - Fixed an issue where character's hair, glasses and water rendered over certain smoke, dust and other 2D effects.
 - Fixed an issue where road textures would break when increasing the LodScale config.
 - Fixed an issue where foliage flickered in and out of existence at higher geometry draw distances.
+- Fixed an issue where grass was shorter and missing its seed heads in DX10.
 - Fixed various HUD and menu UI elements being stretched in widescreen and ultrawide, in addition to restoring console HUD offsets.
 <div align="center">
   <table>

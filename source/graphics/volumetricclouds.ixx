@@ -36,6 +36,8 @@ static constexpr ptrdiff_t nLayerDraw = 0x2B;
 static constexpr uint32_t nNoiseSide = 128;
 static constexpr double fPeriod = 24576.0;  // cloud space wraps here, every noise tile divides it
 static constexpr double fWind = 6.0;        // metres a second along cloud x
+static constexpr double fGrowth = 20.0;     // metres a second the shapes form and fade by
+static constexpr double fChurn = 45.0;      // the same for the billows on their edges
 static constexpr float fHistoryBlend = 0.12f;
 static constexpr double fHistoryGap = 0.25;  // seconds between draws before the history is dropped
 static constexpr float fHistoryMove = 100.0f;
@@ -56,6 +58,7 @@ struct CloudHistory
     bool bParity = false;
     uint32_t nFrame = 0;
     double shift[2]{};
+    double growth[3]{};  // shapes, their finer octaves, billows
     LARGE_INTEGER lastDraw{};
     float last[4][4]{};  // eye, right, up, forward
     float lastProj[2]{};
@@ -238,11 +241,23 @@ static float Distance(const float a[4], const float b[4])
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-// Drifts the cloud space with the wind, wrapped so the floats keep their precision.
+static void Wrap(double& fValue)
+{
+    fValue -= fPeriod * std::floor(fValue / fPeriod);
+}
+
+// Drifts the cloud space with the wind and moves it through the noise, wrapped so the floats keep
+// their precision. The finer octaves run against the shapes as FCIP's do.
 static void UpdateDrift(double fSeconds)
 {
     History.shift[0] -= fWind * fSeconds;
-    History.shift[0] -= fPeriod * std::floor(History.shift[0] / fPeriod);
+    History.growth[0] += fGrowth * fSeconds;
+    History.growth[1] -= 1.5 * fGrowth * fSeconds;
+    History.growth[2] += (fGrowth + fChurn) * fSeconds;
+
+    Wrap(History.shift[0]);
+    for (auto& fGrowthZ : History.growth)
+        Wrap(fGrowthZ);
 }
 
 // The cloud registers, and whether last frame's history lines up with this one.
@@ -258,9 +273,11 @@ static void ApplyCloudConstants(VolConstants& constants, uintptr_t nEnvironment,
     const float frame[4] = { float(History.nFrame & 255), float(nRay & 3), float(nRay >> 2),
                              bHistory ? fHistoryBlend : 0.0f };
     const float shift[4] = { float(History.shift[0]), float(History.shift[1]), std::fmod(fClock / 1800.0f, 1.0f),
-                             std::fmod(fClock / 240.0f, 1.0f) };
+                             0.0f };
+    const float growth[4] = { float(History.growth[0]), float(History.growth[1]), float(History.growth[2]), 0.0f };
     std::memcpy(c[kRegFrame], frame, sizeof(frame));
     std::memcpy(c[kRegCloudShift], shift, sizeof(shift));
+    std::memcpy(c[kRegCloudGrowth], growth, sizeof(growth));
     std::memcpy(c[kRegCloudLight], reinterpret_cast<const void*>(nEnvironment + nCloudAmbientColor), sizeof(c[0]));
     c[kRegCloudLight][3] = Coverage(nEnvironment);
 

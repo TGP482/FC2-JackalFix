@@ -30,6 +30,8 @@ export enum VolRegister : size_t
     kRegPrevUp,
     kRegPrevForward,
     kRegPrevProj,
+    kRegCloudGrowth,
+    kRegDepthProj,
     nVolRegisters,
 };
 
@@ -38,11 +40,13 @@ export enum VolRegister : size_t
 export constexpr const char* szVolumetricShaders = R"(
 #ifdef SM4
 #define TARGET SV_Target
+#define DEPTH_TARGET SV_Depth
 #define BEGIN_CONSTANTS cbuffer Volumetrics : register(b0) {
 #define END_CONSTANTS };
 #define REG(n) : packoffset(c##n)
 #else
 #define TARGET COLOR0
+#define DEPTH_TARGET DEPTH
 #define BEGIN_CONSTANTS
 #define END_CONSTANTS
 #define REG(n) : register(c##n)
@@ -83,12 +87,14 @@ float4 g_FogColorVector REG(13);
 float4 g_FogColorRange REG(14);
 float4 g_Exposure REG(15);   // BloomAdaptationFactor, which the game's lighting and fog are scaled by
 float4 g_Frame REG(16);      // frame, ray offset in the 4x4 block, history weight (0 without one)
-float4 g_CloudShift REG(17); // world xy to cloud xy, weather and detail noise slices
+float4 g_CloudShift REG(17); // world xy to cloud xy, weather noise slice
 float4 g_CloudLight REG(18); // the cloud layer's ambient colour, coverage
 float4 g_PrevRight REG(19);  // last frame's camera
 float4 g_PrevUp REG(20);
 float4 g_PrevForward REG(21);
 float4 g_PrevProj REG(22);   // last frame's P00, P11
+float4 g_CloudGrowth REG(23); // cloud z through the noise for the shapes, their finer octaves and the billows
+float4 g_DepthProj REG(24);  // depth buffer value = (d * x + y) / (d * z) at view depth d
 END_CONSTANTS
 
 sampler2D g_DepthTex : register(s0);
@@ -181,7 +187,7 @@ float4 main(float2 uv : TEXCOORD0) : TARGET
 }
 #endif
 
-#ifdef FOG_COMPOSITE
+#if defined(FOG_COMPOSITE) || defined(FOG_WATER)
 // A march over length a taken to length b, as if the fog along it were even.
 float4 Stretch(float4 f, float a, float b)
 {
@@ -193,7 +199,7 @@ float4 Stretch(float4 f, float a, float b)
 
 // Depth aware upsample of the four half res neighbours, each stretched to this depth, so a thin
 // blade in front of the sky does not take the sky's fog.
-float4 main(float2 uv : TEXCOORD0) : TARGET
+float4 FogOver(float2 uv)
 {
     float depth = SceneDepth(uv);
     if (depth <= 0.0)
@@ -219,6 +225,23 @@ float4 main(float2 uv : TEXCOORD0) : TARGET
 }
 #endif
 
+#ifdef FOG_COMPOSITE
+float4 main(float2 uv : TEXCOORD0) : TARGET { return FogOver(uv); }
+#endif
+
+#ifdef FOG_WATER
+static const float kNearer = 0.99;  // the resolved surface itself fails the depth test
+
+// The fog again over whatever the blended passes drew nearer than the resolved depth, the water
+// above all, which draws after the fog. It takes the fog of the resolved surface beneath it.
+float4 main(float2 uv : TEXCOORD0, out float z : DEPTH_TARGET) : TARGET
+{
+    float d = min(SceneDepth(uv), g_Proj.w) * kNearer;
+    z = saturate((d * g_DepthProj.x + g_DepthProj.y) / (d * g_DepthProj.z));
+    return FogOver(uv);
+}
+#endif
+
 
 #if defined(CLOUD_MARCH) || defined(CLOUD_COMPOSITE)
 // A layer high over the land, marched at quarter resolution into a history, then laid over the sky.
@@ -233,6 +256,7 @@ static const float kSigma = 0.05;   // extinction at full density, per metre
 // Optical depth of the horizon haze looking straight up. FC2's distance fog is far too dense to stand
 // for it (FogValues.x 0.006, the land fogs out by 170 m) and the sky dome is drawn without it.
 static const float kHaze = 0.15;
+static const float kLow = 0.15;  // rise along the ray where clouds reach full strength
 static const int kSteps = 40;
 
 sampler3D g_Noise : register(s3);  // perlin worley, worley octaves from 4, 8 and 16 cells
@@ -267,11 +291,13 @@ float Coverage(float2 xy)
     return saturate(Remap(w, 0.45, 0.8, 0.0, 1.0)) * 0.6 * g_CloudLight.w;
 }
 
-// Density at cloud space c (z over the base), hf the height in the layer, before the detail.
+// Density at cloud space c (z over the base), hf the height in the layer, before the detail. The finer
+// octaves move through the noise against the coarse one, so shapes form and fade rather than scroll.
 float Shape(float3 c, float hf, float cov)
 {
-    float4 n = Noise3(c / kShapeTile);
-    float low = dot(n.gba, float3(0.625, 0.25, 0.125));
+    float4 n = Noise3((c + float3(0.0, 0.0, g_CloudGrowth.x)) / kShapeTile);
+    float3 finer = Noise3((c + float3(0.0, 0.0, g_CloudGrowth.y)) / kShapeTile).gba;
+    float low = dot(finer, float3(0.625, 0.25, 0.125));
     float shape = saturate((saturate(Remap(n.r, low - 1.0, 1.0, 0.0, 1.0)) - 0.6) / 0.28);
     float top = 0.35 + 1.0833 * cov;
     shape *= saturate(hf * 10.0) * saturate((top - hf) / (0.6 * top));
@@ -281,7 +307,7 @@ float Shape(float3 c, float hf, float cov)
 // Detail eats the edges: wisps at the bottom, billows on top.
 float Erode(float d, float3 c, float hf, float amount)
 {
-    float3 n = Noise3(c / kDetailTile + float3(0.0, 0.0, g_CloudShift.w)).gba;
+    float3 n = Noise3((c + float3(0.0, 0.0, g_CloudGrowth.z)) / kDetailTile).gba;
     float f = dot(n, float3(0.625, 0.25, 0.125));
     f = lerp(f, 1.0 - f, saturate(hf * 4.0));
     return saturate(Remap(d, f * amount, 1.0, 0.0, 1.0));
@@ -307,7 +333,7 @@ float LightDepth(float3 c, float3 toLight, float thick, float cov)
 }
 
 // Horizon haze: low clouds take the fog colour and fade into the sky, never past the level's most
-// fog. Dark skies fade them.
+// fog. The sky overhead carries them, the horizon only thinly; dark skies fade them.
 float4 Haze(float3 dir, float3 scatter, float trans)
 {
     float most = saturate(g_Fog.z);
@@ -317,7 +343,7 @@ float4 Haze(float3 dir, float3 scatter, float trans)
     float3 fog = FogColorAlong(dir);
     scatter = lerp(scatter, fog * a, haze);
     float lum = dot(g_LightColor.rgb + fog, float3(0.3, 0.59, 0.11));
-    float keep = saturate(dir.z * 12.0) * (1.0 - haze * haze) * saturate(lum * 3.0);
+    float keep = smoothstep(0.0, kLow, dir.z) * (1.0 - haze * haze) * saturate(lum * 3.0);
     return float4(scatter * keep * g_Exposure.x, 1.0 - a * keep);
 }
 

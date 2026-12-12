@@ -4,6 +4,7 @@ module;
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 export module volumetrics;
 
@@ -23,13 +24,15 @@ import volumetricshaders;
 // read. Camera, fog and depth unpacking come from the provider, the sun and moon from the time of day
 // state the sky render fetches (FUN_1033E9E0), so the fog follows the day and night cycle and the
 // weather. No sun shadow map is read, so there are no light shafts. Only drawn with a world loaded, so
-// the main menu background stays stock.
+// the main menu background stays stock. The water draws in BlendedAfterWater (0x22), after the fog,
+// so once that pass is done the fog goes over it again, where the depth buffer holds it.
 
 // Scene pass, as FUN_103671D0 sets it up and FUN_1039D900 runs it.
 static constexpr uintptr_t nPassTarget = 0x24;
 static constexpr uintptr_t nPassProvider = 0x6C;
 
 // CViewportShaderParameterProvider, each value 0x10 past the slot FUN_103788F0 registers.
+static constexpr uintptr_t nProjectionMatrix = 0x80;      // 16 floats, row major
 static constexpr uintptr_t nViewPoint = 0x2B0;
 static constexpr uintptr_t nCameraRight = 0x310;
 static constexpr uintptr_t nCameraDirection = 0x330;
@@ -52,6 +55,11 @@ static constexpr uintptr_t nSunColor = 0x160;
 static constexpr uintptr_t nMoonDirection = 0x194;
 static constexpr uintptr_t nMoonColor = 0x1A0;
 static constexpr size_t nEnvironmentSize = 0x240;
+
+// Projection entries that take view depth to the depth buffer.
+static constexpr size_t nZScale = 10;  // row 2, column 2
+static constexpr size_t nZW = 11;      // row 2, column 3
+static constexpr size_t nZOffset = 14; // row 3, column 2
 
 // Packed depth reads 1.0 on the sky; the float resolve sits at the far plane there.
 static constexpr float fPackedSkyShare = 0.998f;
@@ -78,7 +86,17 @@ struct Light
     Float4 color;
 };
 
+// What the water pass needs from the fog drawn before the blended passes this frame.
+struct WaterFog
+{
+    bool bReady = false;
+    uintptr_t nSceneTarget = 0;
+    uintptr_t nDepthTexture = 0;
+    VolConstants constants;
+};
+
 static std::atomic<bool> bVolumetricFog{ false };
+static WaterFog Water;
 static Renderer eRenderer = Renderer::None;
 static uintptr_t nEnvironment = 0;
 
@@ -150,6 +168,18 @@ static Float4 DepthUnpack(uintptr_t nProvider, bool bPacked, float fFar)
     return weights;
 }
 
+// Depth buffer value at view depth d: (d * x + y) / (d * z). The provider may hold the matrix
+// transposed, so the offset is whichever off diagonal entry is not the unit w term.
+static Float4 DepthProjection(uintptr_t nProvider)
+{
+    const auto* pMatrix = reinterpret_cast<const float*>(nProvider + nProjectionMatrix);
+    float fW = pMatrix[nZW];
+    float fOffset = pMatrix[nZOffset];
+    if (std::fabs(std::fabs(fW) - 1.0f) > 1e-3f)
+        std::swap(fW, fOffset);
+    return { pMatrix[nZScale], fOffset, fW, 0.0f };
+}
+
 // False while the camera is not set up.
 static bool BuildConstants(uintptr_t nProvider, VolSize scene, bool bPacked, VolConstants& constants)
 {
@@ -178,6 +208,7 @@ static bool BuildConstants(uintptr_t nProvider, VolSize scene, bool bPacked, Vol
     Store(constants.c[kRegExposure], ReadFloat4(nProvider + nBloomAdaptationFactor));
     Store(constants.c[kRegLightDir], light.dir);
     Store(constants.c[kRegLightColor], light.color);
+    Store(constants.c[kRegDepthProj], DepthProjection(nProvider));
     return true;
 }
 
@@ -236,9 +267,27 @@ static void RenderVolumetrics(uintptr_t nPass)
         if (bClouds)
             RunVolumetricClouds(*pDevice, constants, nEnvironment);
         if (bFog)
+        {
             RunFog(*pDevice, constants);
+            Water = { true, nSceneTarget, nDepthTexture, constants };
+        }
     }
 
+    pDevice->End();
+}
+
+// After the blended passes: the fog again over the water they drew on top of it.
+static void RenderWaterFog()
+{
+    if (!Water.bReady)
+        return;
+    Water.bReady = false;
+
+    auto* pDevice = ActiveDevice();
+    if (!pDevice || !pDevice->Begin(Water.nSceneTarget, Water.nDepthTexture))
+        return;
+
+    pDevice->Draw({ VolShader::FogWater, VolTexture::FogA, VolTexture::None, VolBlend::OverNearer }, Water.constants);
     pDevice->End();
 }
 
@@ -277,6 +326,24 @@ public:
                 RenderVolumetrics(regs.eax);
             });
 
+            // BlendedAfterWater just run, in FUN_10342360 then FUN_10355F60.
+            auto* pGameplayAfterWater = dunia_find("8B 48 04 6A 22 E8 ? ? ? ? 8B C8 E8 ? ? ? ? 80 7F 11 00 74", 17);
+            auto* pResolveAfterWater = dunia_find(
+                "6A 22 E8 ? ? ? ? 8B C8 E8 ? ? ? ? 8B 46 14 8B 48 04 68 01 01 00 00", 14);
+
+            if (pGameplayAfterWater && pResolveAfterWater)
+            {
+                static auto GameplayAfterWaterHook = safetyhook::create_mid(pGameplayAfterWater, [](SafetyHookContext&)
+                {
+                    RenderWaterFog();
+                });
+
+                static auto ResolveAfterWaterHook = safetyhook::create_mid(pResolveAfterWater, [](SafetyHookContext&)
+                {
+                    RenderWaterFog();
+                });
+            }
+
             BindBool(bVolumetricFog, PREF_VOLUMETRICFOG);
         };
 
@@ -285,12 +352,14 @@ public:
         {
             eRenderer = Renderer::DX9;
             nEnvironment = 0;
+            Water.bReady = false;
         };
 
         JackalFix::onFrameEndDX10Event() += [](void*, void*)
         {
             eRenderer = Renderer::DX10;
             nEnvironment = 0;
+            Water.bReady = false;
         };
 
         JackalFix::onDeviceResetEvent() += []()
