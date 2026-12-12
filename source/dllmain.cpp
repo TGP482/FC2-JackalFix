@@ -56,6 +56,7 @@ import fpsfixes;
 import guiduplicates;
 import hudfixes;
 import debug;
+import framecapture;
 import logging;
 import effectsorting;
 import jackalfixmenu;

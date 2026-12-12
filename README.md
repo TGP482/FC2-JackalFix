@@ -163,6 +163,7 @@ Noclip = 0
 NoclipKey = F1
 Freecam = 0
 FreecamKey = F2
+CaptureKey = F3
 ```
 
 ### Credits

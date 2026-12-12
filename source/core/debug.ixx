@@ -373,7 +373,7 @@ static bool FreecamEnabled() { return bIniFreecamEnabled && !JackalFixInMultipla
 static int32_t DiamondTarget() { return JackalFixInMultiplayer() ? 0 : nIniDiamondTarget; }
 
 // A name from the table, a decimal virtual key code, or a hex one. Anything else disables the key.
-static int ParseKeyName(std::string_view szName)
+export int ParseKeyName(std::string_view szName)
 {
     struct NamedKey
     {

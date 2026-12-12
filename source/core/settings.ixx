@@ -72,6 +72,7 @@ export enum Pref
     PREF_DEBUGNOCLIPKEY,
     PREF_DEBUGFREECAM,
     PREF_DEBUGFREECAMKEY,
+    PREF_DEBUGCAPTUREKEY,
 
     COUNT,
 };
@@ -238,6 +239,7 @@ private:
         mPrefs[PREF_DEBUGFREECAM] = ReadInt(iniReader, "Debug", "Freecam", 0, 0, 1);
         mPrefs[PREF_DEBUGNOCLIPKEY] = iniReader.ReadString("Debug", "NoclipKey", "F1");
         mPrefs[PREF_DEBUGFREECAMKEY] = iniReader.ReadString("Debug", "FreecamKey", "F2");
+        mPrefs[PREF_DEBUGCAPTUREKEY] = iniReader.ReadString("Debug", "CaptureKey", "");
 
         for (const auto& [pref, szKey] : std::initializer_list<std::pair<Pref, const char*>>{
                 { PREF_DEBUGINVINCIBILITY, "Invincibility" },
