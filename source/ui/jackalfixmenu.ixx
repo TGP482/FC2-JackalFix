@@ -432,6 +432,7 @@ static const MenuRow GraphicsRows[]
     Boolean(L"Rim Lighting", PREF_RIMLIGHTING, "Graphics", "RimLighting"),
     Boolean(L"Sprint And Aim Blur", PREF_SPRINTAIMBLUR, "Graphics", "SprintAimBlur"),
     Range  (L"Saturation", PREF_SATURATION, "Graphics", "Saturation", VALUE_FLOAT, 0, 100, 5, 100.0f, L"%.2f"),
+    Boolean(L"Console Gamma", PREF_CONSOLEGAMMA, "Graphics", "ConsoleGamma"),
     Boolean(L"Volumetric Fog", PREF_VOLUMETRICFOG, "Graphics", "VolumetricFog"),
     Boolean(L"Volumetric Clouds", PREF_VOLUMETRICCLOUDS, "Graphics", "VolumetricClouds"),
 };
@@ -657,6 +658,7 @@ static const PrefDefault PrefDefaults[]
     { PREF_RIMLIGHTING,             1   },
     { PREF_SPRINTAIMBLUR,           1   },
     { PREF_SATURATION,              50  }, // 0.50
+    { PREF_CONSOLEGAMMA,            1   },
     { PREF_VOLUMETRICFOG,           0   },
     { PREF_VOLUMETRICCLOUDS,        0   },
 

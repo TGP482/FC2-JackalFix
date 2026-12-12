@@ -32,6 +32,7 @@ import shadowresolution;
 import rimlighting;
 import postfx;
 import saturation;
+import consolegamma;
 import volumetrics;
 import volumetricclouds;
 import borderless;

@@ -45,6 +45,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Rim Lighting** - Toggles the rim lighting glow on the edges of characters, mainly visible at night.
 - **Sprint And Aim Blur** - Toggles the screen blur while sprinting and while aiming down sights.
 - **Saturation** - Adjust the saturation levels from the game's 0.5 default, range: 0.0 - 1.0.
+- **Console Gamma** - Restores the Xbox 360's darker gamma curve, making the image less washed out.
 - **Volumetric Fog** - Adds volumetric height fog lit by the sun and moon, following the game's fog, weather and day and night cycle.
 - **Volumetric Clouds** - Adds ray marched volumetric clouds.
 <div align="center">

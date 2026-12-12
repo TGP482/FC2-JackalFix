@@ -42,6 +42,7 @@ export enum Pref
     PREF_RIMLIGHTING,
     PREF_SPRINTAIMBLUR,
     PREF_SATURATION,
+    PREF_CONSOLEGAMMA,
     PREF_VOLUMETRICFOG,
     PREF_VOLUMETRICCLOUDS,
     PREF_BEYONDULTRAGEOMETRY,
@@ -161,6 +162,7 @@ private:
         mPrefs[PREF_RIMLIGHTING] = ReadInt(iniReader, "Graphics", "RimLighting", 1, 0, 1);
         mPrefs[PREF_SPRINTAIMBLUR] = ReadInt(iniReader, "Graphics", "SprintAimBlur", 1, 0, 1);
         mPrefs[PREF_SATURATION] = std::clamp(iniReader.ReadFloat("Graphics", "Saturation", 0.5f), 0.0f, 4.0f);
+        mPrefs[PREF_CONSOLEGAMMA] = ReadInt(iniReader, "Graphics", "ConsoleGamma", 1, 0, 1);
         mPrefs[PREF_VOLUMETRICFOG] = ReadInt(iniReader, "Graphics", "VolumetricFog", 0, 0, 1);
         mPrefs[PREF_VOLUMETRICCLOUDS] = ReadInt(iniReader, "Graphics", "VolumetricClouds", 0, 0, 1);
 
