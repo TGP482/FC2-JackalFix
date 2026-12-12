@@ -43,6 +43,14 @@ static constexpr size_t nTileOffsetV = 13;
 
 static std::atomic<int32_t> nShadowResolution{ 2048 };
 
+// The sun cascade size this frame, 0 until the first sun shadow pass.
+static std::atomic<uint32_t> nSunCascade{ 0 };
+
+export uint32_t JackalFixSunCascadeSize()
+{
+    return nSunCascade.load(std::memory_order_relaxed);
+}
+
 static const uint32_t* pPlatform = nullptr;
 
 static SafetyHookMid CascadeSizeHook{};
@@ -80,11 +88,12 @@ static uint32_t GridSlice(uintptr_t nGroup, uintptr_t nLight)
 static void SetCascadeSize(SafetyHookContext& regs)
 {
     const auto nSize = static_cast<uint32_t>(nShadowResolution.load(std::memory_order_relaxed));
-    if (nSize <= *At(regs.edi, nGroupMapHeight) || !JackalFixShadowsAreUltra())
-        return;
-
-    *At(regs.edi, nGroupMapWidth) = nSize * nSunCascades;
-    *At(regs.edi, nGroupMapHeight) = nSize;
+    if (nSize > *At(regs.edi, nGroupMapHeight) && JackalFixShadowsAreUltra())
+    {
+        *At(regs.edi, nGroupMapWidth) = nSize * nSunCascades;
+        *At(regs.edi, nGroupMapHeight) = nSize;
+    }
+    nSunCascade.store(*At(regs.edi, nGroupMapHeight), std::memory_order_relaxed);
 }
 
 // FUN_103A9FE0, the group's target size just loaded. EAX = group, EBX width, EDX height.

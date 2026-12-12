@@ -6,6 +6,7 @@ module;
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <d3d9.h>
 #include <d3d10.h>
 
 export module shadowfilter;
@@ -13,10 +14,11 @@ export module shadowfilter;
 import common;
 import dunia;
 import logging;
+import shadowresolution;
 
 // The sun shadow receivers filter with eight compare taps at fixed texel offsets, so the penumbra shrinks past
-// the 2048 cascade. D3D10 receivers are rewritten on creation: the taps keep their 2048 spacing and each spreads
-// over four samples.
+// the 2048 cascade. Receivers are rewritten on creation: the taps keep their 2048 spacing and each spreads over
+// four samples.
 
 using Tokens = std::vector<uint32_t>;
 
@@ -461,7 +463,7 @@ static bool RewriteKernel(const void* pCode, size_t nSize, std::vector<uint8_t>&
     return false;
 }
 
-// Hooks
+// Direct3D 10 hooks
 
 // CD3D10Renderer, device at +38h.
 static constexpr uintptr_t nRendererDevice = 0x38;
@@ -507,6 +509,446 @@ static void DeviceCreated(SafetyHookContext& regs)
     bHooked = true;
 }
 
+// Direct3D 9
+
+namespace dx9
+{
+
+// SM3 opcodes.
+static constexpr uint32_t nOpMov = 1;
+static constexpr uint32_t nOpAdd = 2;
+static constexpr uint32_t nOpMad = 4;
+static constexpr uint32_t nOpMul = 5;
+static constexpr uint32_t nOpDcl = 31;
+static constexpr uint32_t nOpDefb = 47;
+static constexpr uint32_t nOpDefi = 48;
+static constexpr uint32_t nOpDef = 81;
+static constexpr uint32_t nOpTexld = 66;
+static constexpr uint32_t nOpTexldl = 95;
+static constexpr uint32_t nOpIfc = 41;
+static constexpr uint32_t nOpElse = 42;
+static constexpr uint32_t nOpEndIf = 43;
+static constexpr uint32_t nOpComment = 0xFFFE;
+static constexpr uint32_t nOpEnd = 0xFFFF;
+
+// Instruction token: opcode in bits 0..15, controls in 16..23, parameter count in 24..27.
+static constexpr uint32_t nIfGreater = 1u << 16;
+static constexpr uint32_t nPredicated = 1u << 28;
+static constexpr uint32_t nPixelShader30 = 0xFFFF0300;
+
+// Parameter token: number in bits 0..10, type in 28..30 plus 11..12, relative flag at 13.
+static constexpr uint32_t nTypeTemp = 0;
+static constexpr uint32_t nTypeConst = 2;
+static constexpr uint32_t nTypeSampler = 10;
+static constexpr uint32_t nRelative = 1u << 13;
+static constexpr uint32_t nIdentity = 0xE4;
+static constexpr uint32_t nModNegate = 1;
+static constexpr uint32_t nMaxTemps = 32;
+
+// Constants the rewritten receivers read, above anything the game uses. One constant register per instruction.
+static constexpr uint32_t nCornerConst = 222; // spread x, -spread y, 0.25, 0
+static constexpr uint32_t nSpreadConst = 223; // spread x, spread y, k, 1
+
+struct Instruction
+{
+    size_t nAt;
+    uint32_t nOpcode;
+    size_t nParams;
+};
+
+// The eight taps of one stock kernel and the register their offsets are added to.
+struct Kernel
+{
+    size_t Taps[8];
+    size_t nFirstWriter;
+    uint32_t nBase;
+};
+
+static uint32_t TypeOf(uint32_t nParam)
+{
+    return ((nParam >> 28) & 7) | ((nParam >> 8) & 0x18);
+}
+
+static uint32_t TypeBits(uint32_t nType)
+{
+    return ((nType & 7) << 28) | ((nType & 0x18) << 8);
+}
+
+static uint32_t Mask(const char* sz)
+{
+    uint32_t n = 0;
+    for (const char* p = sz; *p; p++)
+        n |= 1u << (std::strchr("xyzw", *p) - "xyzw");
+    return n;
+}
+
+static uint32_t Dst(uint32_t nType, uint32_t nRegister, const char* szMask)
+{
+    return 0x80000000 | TypeBits(nType) | nRegister | (Mask(szMask) << 16);
+}
+
+static uint32_t Src(uint32_t nType, uint32_t nRegister, uint32_t nSwizzle = nIdentity, uint32_t nModifier = 0)
+{
+    return 0x80000000 | TypeBits(nType) | nRegister | (nSwizzle << 16) | (nModifier << 24);
+}
+
+static uint32_t Temp(uint32_t nRegister, const char* szSwizzle, uint32_t nModifier = 0)
+{
+    return Src(nTypeTemp, nRegister, Swizzle(szSwizzle), nModifier);
+}
+
+static uint32_t Const(uint32_t nRegister, const char* szSwizzle, uint32_t nModifier = 0)
+{
+    return Src(nTypeConst, nRegister, Swizzle(szSwizzle), nModifier);
+}
+
+static void Emit(Tokens& out, uint32_t nOpcode, std::initializer_list<uint32_t> params)
+{
+    out.push_back(nOpcode | (static_cast<uint32_t>(params.size()) << 24));
+    out.insert(out.end(), params.begin(), params.end());
+}
+
+// nop, call through label, rep through breakc, texkill and breakp write nothing; declarations are skipped.
+static bool HasDestination(uint32_t nOpcode)
+{
+    switch (nOpcode)
+    {
+    case 0: case 25: case 26: case 27: case 28: case 29: case 30: case 38: case 39: case 40:
+    case nOpIfc: case nOpElse: case nOpEndIf: case 44: case 45: case 65: case 96:
+    case nOpDcl: case nOpDefb: case nOpDefi: case nOpDef:
+        return false;
+    default:
+        return true;
+    }
+}
+
+// call through label, rep through breakc, breakp.
+static bool IsFlowControl(uint32_t nOpcode)
+{
+    return (nOpcode >= 25 && nOpcode <= 30) || (nOpcode >= 38 && nOpcode <= 45) || nOpcode == 96;
+}
+
+static bool Parse(const Tokens& t, std::vector<Instruction>& program)
+{
+    for (size_t i = 1; i < t.size();)
+    {
+        const uint32_t nOpcode = t[i] & 0xFFFF;
+        if (nOpcode == nOpEnd)
+            return true;
+
+        size_t nParams = (t[i] >> 24) & 0xF;
+        if (nOpcode == nOpComment)
+            nParams = (t[i] >> 16) & 0x7FFF;
+        else
+            program.push_back({ i, nOpcode, nParams });
+        i += 1 + nParams;
+    }
+    return false;
+}
+
+// Temp writes and every temp or constant read, as the patch needs them.
+struct Usage
+{
+    uint32_t nTemps = 0;
+    bool bSafe = true;
+};
+
+static Usage ScanUsage(const Tokens& t, const std::vector<Instruction>& program)
+{
+    Usage usage;
+    for (const auto& in : program)
+    {
+        if (in.nOpcode == nOpDcl || in.nOpcode == nOpDef || in.nOpcode == nOpDefi || in.nOpcode == nOpDefb)
+        {
+            const uint32_t nParam = t[in.nAt + (in.nOpcode == nOpDcl ? 2 : 1)];
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nCornerConst)
+                usage.bSafe = false;
+            continue;
+        }
+        for (size_t p = 1; p <= in.nParams; p++)
+        {
+            const uint32_t nParam = t[in.nAt + p];
+            if (nParam & nRelative)
+                usage.bSafe = false;
+            if (TypeOf(nParam) == nTypeTemp)
+                usage.nTemps = (std::max)(usage.nTemps, (nParam & 0x7FF) + 1);
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nCornerConst)
+                usage.bSafe = false;
+        }
+    }
+    return usage;
+}
+
+static bool WritesTemp(const Tokens& t, const Instruction& in, uint32_t nRegister)
+{
+    if (!HasDestination(in.nOpcode) || in.nParams == 0)
+        return false;
+    const uint32_t nDst = t[in.nAt + 1];
+    return TypeOf(nDst) == nTypeTemp && (nDst & 0x7FF) == nRegister;
+}
+
+static bool IsPlainTemp(uint32_t nParam)
+{
+    return TypeOf(nParam) == nTypeTemp && ((nParam >> 16) & 0xFF) == nIdentity && ((nParam >> 24) & 0xF) == 0
+        && !(nParam & nRelative);
+}
+
+// Each tap's coordinate comes from an add or mad onto one shared register that holds still until the last tap.
+static bool FindKernel(const Tokens& t, const std::vector<Instruction>& program, const size_t* pTaps,
+                       Kernel& kernel)
+{
+    uint32_t nCandidates = 0;
+    size_t Writers[8];
+    for (size_t i = 0; i < 8; i++)
+    {
+        const auto& tap = program[pTaps[i]];
+        const uint32_t nCoord = t[tap.nAt + 2];
+        if ((t[tap.nAt] & nPredicated) || !IsPlainTemp(nCoord))
+            return false;
+
+        size_t w = pTaps[i];
+        while (w > 0 && !WritesTemp(t, program[--w], nCoord & 0x7FF)) {}
+        const auto& writer = program[w];
+        if (!WritesTemp(t, writer, nCoord & 0x7FF) || (writer.nOpcode != nOpAdd && writer.nOpcode != nOpMad))
+            return false;
+
+        uint32_t nSources = 0;
+        for (size_t p = 2; p <= writer.nParams; p++)
+        {
+            const uint32_t nParam = t[writer.nAt + p];
+            if (IsPlainTemp(nParam) && (nParam & 0x7FF) < 32)
+                nSources |= 1u << (nParam & 0x7FF);
+        }
+        nCandidates = i == 0 ? nSources : nCandidates & nSources;
+        Writers[i] = w;
+    }
+
+    if (nCandidates == 0 || (nCandidates & (nCandidates - 1)) != 0)
+        return false;
+
+    kernel.nBase = 0;
+    while (!(nCandidates & (1u << kernel.nBase)))
+        kernel.nBase++;
+
+    kernel.nFirstWriter = *std::min_element(Writers, Writers + 8);
+    const size_t nLastWriter = *std::max_element(Writers, Writers + 8);
+    const size_t nLastTap = *std::max_element(pTaps, pTaps + 8);
+    // The last writer may move the base in place; nothing before it may.
+    for (size_t i = kernel.nFirstWriter; i <= nLastTap; i++)
+    {
+        if (IsFlowControl(program[i].nOpcode))
+            return false;
+        if (i < nLastWriter && WritesTemp(t, program[i], kernel.nBase))
+            return false;
+    }
+
+    std::copy(pTaps, pTaps + 8, kernel.Taps);
+    return true;
+}
+
+static std::vector<Kernel> FindKernels(const Tokens& t, const std::vector<Instruction>& program)
+{
+    std::vector<Kernel> kernels;
+    for (uint32_t nSampler = 0; nSampler < 16; nSampler++)
+    {
+        std::vector<size_t> taps;
+        for (size_t i = 0; i < program.size(); i++)
+        {
+            const uint32_t nParam = program[i].nParams == 3 ? t[program[i].nAt + 3] : 0;
+            if (program[i].nOpcode == nOpTexld && TypeOf(nParam) == nTypeSampler && (nParam & 0x7FF) == nSampler)
+                taps.push_back(i);
+        }
+        if (taps.empty() || taps.size() % 8 != 0)
+            continue;
+
+        for (size_t b = 0; b < taps.size(); b += 8)
+        {
+            Kernel kernel;
+            if (FindKernel(t, program, taps.data() + b, kernel))
+                kernels.push_back(kernel);
+        }
+    }
+
+    // Kernels that interleave would share the scratch registers.
+    auto Earlier = [](const Kernel& a, const Kernel& b) { return a.nFirstWriter < b.nFirstWriter; };
+    std::sort(kernels.begin(), kernels.end(), Earlier);
+    for (size_t k = 1; k < kernels.size(); k++)
+    {
+        if (kernels[k].nFirstWriter <= *std::max_element(kernels[k - 1].Taps, kernels[k - 1].Taps + 8))
+            return {};
+    }
+    return kernels;
+}
+
+// Scratch temps past the game's own: base copy, centre, sample coordinate, sample, sum.
+struct Scratch
+{
+    uint32_t b;
+    uint32_t p;
+    uint32_t q;
+    uint32_t s;
+    uint32_t a;
+};
+
+// texld dst, coord, sampler becomes the tap at the 2048 spacing, four samples past 2048. Sampled with texldl at
+// level 0 inside the branch, as the shadow map has one level.
+static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const Scratch& r)
+{
+    const uint32_t nDst = t[tap.nAt + 1];
+    const uint32_t c = t[tap.nAt + 2] & 0x7FF;
+    const uint32_t nSampler = t[tap.nAt + 3];
+    const uint32_t nZero = Const(nCornerConst, "wwww");
+    const uint32_t nQuarter = Const(nCornerConst, "zzzz");
+
+    Emit(out, nOpIfc | nIfGreater, { Const(nSpreadConst, "zzzz"), Const(nSpreadConst, "wwww") });
+
+    // The game's step is the atlas texel, times a per cascade scale some receivers apply; k brings it to 2048.
+    Emit(out, nOpAdd, { Dst(nTypeTemp, r.p, "xy"), Temp(c, "xyzw"), Temp(r.b, "xyzw", nModNegate) });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.p, "xy"), Temp(r.p, "xyzw"), Const(nSpreadConst, "zzzz"), Temp(r.b, "xyzw") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "z"), Temp(c, "zzzz") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
+
+    static constexpr struct { uint32_t nConst; uint32_t nModifier; } Corners[]
+    {
+        { nSpreadConst, 0 }, { nSpreadConst, nModNegate }, { nCornerConst, 0 }, { nCornerConst, nModNegate },
+    };
+    for (size_t i = 0; i < 4; i++)
+    {
+        const uint32_t nCorner = Const(Corners[i].nConst, "xyzw", Corners[i].nModifier);
+        Emit(out, nOpAdd, { Dst(nTypeTemp, r.q, "xy"), Temp(r.p, "xyzw"), nCorner });
+        Emit(out, nOpTexldl, { Dst(nTypeTemp, r.s, "xyzw"), Temp(r.q, "xyzw"), nSampler });
+        if (i == 0)
+            Emit(out, nOpMul, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.s, "xyzw"), nQuarter });
+        else
+            Emit(out, nOpMad, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.s, "xyzw"), nQuarter, Temp(r.a, "xyzw") });
+    }
+
+    Emit(out, nOpElse, {});
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), Temp(c, "xyzw") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
+    Emit(out, nOpTexldl, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.q, "xyzw"), nSampler });
+    Emit(out, nOpEndIf, {});
+
+    Emit(out, nOpMov, { nDst, Temp(r.a, "xyzw") });
+}
+
+static bool RewriteKernel(const DWORD* pCode, Tokens& out)
+{
+    if (!pCode || pCode[0] != nPixelShader30)
+        return false;
+
+    size_t nSize = 1;
+    while ((pCode[nSize] & 0xFFFF) != nOpEnd || (pCode[nSize] >> 16) != 0)
+    {
+        const uint32_t nOpcode = pCode[nSize] & 0xFFFF;
+        nSize += 1 + (nOpcode == nOpComment ? (pCode[nSize] >> 16) & 0x7FFF : (pCode[nSize] >> 24) & 0xF);
+    }
+    const Tokens t(pCode, pCode + nSize + 1);
+
+    std::vector<Instruction> program;
+    if (!Parse(t, program))
+        return false;
+
+    const auto usage = ScanUsage(t, program);
+    const auto kernels = FindKernels(t, program);
+    if (kernels.empty() || !usage.bSafe || usage.nTemps + 5 > nMaxTemps)
+        return false;
+
+    const Scratch r{ usage.nTemps, usage.nTemps + 1, usage.nTemps + 2, usage.nTemps + 3, usage.nTemps + 4 };
+    out.assign(t.begin(), t.begin() + 1);
+    size_t nCursor = 1;
+    for (const auto& kernel : kernels)
+    {
+        const size_t nWriterAt = program[kernel.nFirstWriter].nAt;
+        out.insert(out.end(), t.begin() + nCursor, t.begin() + nWriterAt);
+        Emit(out, nOpMov, { Dst(nTypeTemp, r.b, "xyzw"), Temp(kernel.nBase, "xyzw") });
+        nCursor = nWriterAt;
+
+        size_t Order[8];
+        std::copy(kernel.Taps, kernel.Taps + 8, Order);
+        std::sort(Order, Order + 8);
+        for (size_t tap : Order)
+        {
+            const auto& in = program[tap];
+            out.insert(out.end(), t.begin() + nCursor, t.begin() + in.nAt);
+            EmitTap(out, t, in, r);
+            nCursor = in.nAt + 1 + in.nParams;
+        }
+    }
+    out.insert(out.end(), t.begin() + nCursor, t.end());
+    return true;
+}
+
+// CD3D9Renderer, device at +38h.
+static constexpr uintptr_t nRendererDevice = 0x38;
+
+// IDirect3DDevice9 vtable slot.
+static constexpr size_t nCreatePixelShaderSlot = 106;
+
+// Each side of the D3D9 atlas, a row of three cascades.
+static constexpr float fCascadesWide = 3.0f;
+
+static SafetyHookMid DeviceCreatedHook{};
+static SafetyHookInline CreatePixelShaderHook{};
+static std::atomic<bool> bLoggedFirst{ false };
+static std::atomic<bool> bLoggedFailure{ false };
+
+static HRESULT STDMETHODCALLTYPE CreatePixelShader(IDirect3DDevice9* pDevice, const DWORD* pCode,
+                                                  IDirect3DPixelShader9** ppShader)
+{
+    Tokens patched;
+    if (RewriteKernel(pCode, patched))
+    {
+        const auto* pPatched = reinterpret_cast<const DWORD*>(patched.data());
+        const auto hr = CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pPatched, ppShader);
+        if (SUCCEEDED(hr))
+        {
+            if (!bLoggedFirst.exchange(true))
+                LogInfo("Shadow filter: D3D9 sun shadow receivers rewritten");
+            return hr;
+        }
+        if (!bLoggedFailure.exchange(true))
+            LogWarn("Shadow filter: rewritten D3D9 receiver refused (0x{:08X}), stock shader kept",
+                    static_cast<uint32_t>(hr));
+    }
+    return CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pCode, ppShader);
+}
+
+// FUN_10425090, past device creation. EDI = renderer.
+static void DeviceCreated(SafetyHookContext& regs)
+{
+    static bool bHooked = false;
+    auto* pDevice = *reinterpret_cast<IDirect3DDevice9**>(regs.edi + nRendererDevice);
+    if (bHooked || pDevice == nullptr)
+        return;
+
+    auto** ppVTable = *reinterpret_cast<void***>(pDevice);
+    CreatePixelShaderHook = safetyhook::create_inline(ppVTable[nCreatePixelShaderSlot], CreatePixelShader);
+    bHooked = true;
+}
+
+// Left at zero until the first sun pass, which keeps every receiver on its stock tap.
+static void UpdateConstants(IDirect3DDevice9* pDevice)
+{
+    const auto fCascade = static_cast<float>(JackalFixSunCascadeSize());
+    if (fCascade == 0.0f)
+        return;
+
+    const float k = (std::max)(fCascade / fStockCascade, 1.0f);
+    const float fSpread = std::sqrt((k * k - 1.0f) / 6.0f);
+    const float fSpreadX = fSpread / (fCascade * fCascadesWide);
+    const float fSpreadY = fSpread / fCascade;
+
+    const float Constants[2][4]
+    {
+        { fSpreadX, -fSpreadY, 0.25f, 0.0f },
+        { fSpreadX, fSpreadY, k, 1.0f },
+    };
+    pDevice->SetPixelShaderConstantF(nCornerConst, &Constants[0][0], 2);
+}
+
+}
+
 class ShadowFilter
 {
 public:
@@ -518,6 +960,17 @@ public:
                 DeviceCreatedHook = safetyhook::create_mid(p, DeviceCreated);
             else
                 LogWarn("Shadow filter: D3D10 device creation not found");
+
+            if (auto* p = dunia_find("8B 57 38 52 8B CF 89 5F 08 E8 ? ? ? ? 8B CF E8 ? ? ? ? 33 F6"))
+                dx9::DeviceCreatedHook = safetyhook::create_mid(p, dx9::DeviceCreated);
+            else
+                LogWarn("Shadow filter: D3D9 device creation not found");
+        };
+
+        JackalFix::onFrameEndDX9Event() += [](void* pDevice)
+        {
+            if (pDevice)
+                dx9::UpdateConstants(static_cast<IDirect3DDevice9*>(pDevice));
         };
     }
 } ShadowFilter;
