@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <atomic>
 #include <cstdint>
 
 export module hudfixes;
@@ -8,6 +9,7 @@ export module hudfixes;
 import common;
 import dunia;
 import internalres;
+import settings;
 
 // Layout
 
@@ -46,6 +48,9 @@ static constexpr ptrdiff_t nDisplayValid = 0x00;
 static constexpr ptrdiff_t nDisplayWidth = 0x08;
 static constexpr ptrdiff_t nDisplayHeight = 0x0C;
 static constexpr ptrdiff_t nDisplayAspect = 0x10;
+
+// Off for the PC layout: same size, but each zone lands where vanilla's stretched canvas puts it.
+static std::atomic<bool> bConsoleOffsets{ true };
 
 // HUD canvas height as a fraction of content height: console renders 1280x696 in a 720p signal.
 static constexpr int nCanvasHeightNumerator = 29;
@@ -94,6 +99,14 @@ static constexpr int nDesignWidthLeft = 1437;
 static constexpr int nDesignWidthRight = 1447;
 static constexpr int nDesignWidthLeftSD = 1222;
 static constexpr int nDesignWidthRightSD = 1193;
+
+// Zone extremes from the table above and the row bands, the points the PC layout pins.
+static constexpr float fLeftExtreme = -136.8f;
+static constexpr float fRightExtreme = 1120.0f;
+static constexpr float fLeftExtremeSD = -26.0f;
+static constexpr float fRightExtremeSD = 990.0f;
+static constexpr float fTopExtreme = 118.0f;
+static constexpr float fBottomExtreme = 725.0f;
 
 // Column boundaries. Left is 60 not 0 to keep all five health bar segments (-140..42) one side.
 static constexpr int nLeftZoneMax = 60;
@@ -397,6 +410,9 @@ static float fBackdropScaleY = 1.0f;
 static float fContentCentre = 0.0f;
 static float fDeltaLeft = 0.0f;
 static float fDeltaRight = 0.0f;
+static float fDeltaTop = 0.0f;
+static float fDeltaBottom = 0.0f;
+static float fDeltaBottomRight = 0.0f;
 static bool bWidescreenLayout = true;
 
 // Widget::GetPackage through the vtable; no static call site to match.
@@ -477,6 +493,14 @@ static bool IsAnchoredElement(float fOriginX, float fWidth)
     return fWidth < fBox;
 }
 
+// Vanilla maps the whole authored canvas onto the frame, so a point sits at (p + origin) / size of it.
+// The shift that puts p at that fraction of the corrected canvas.
+static float VanillaDelta(float fPoint, int nAuthoredOrigin, int nAuthoredSize, int nFixedOrigin, int nFixedSize)
+{
+    const float fFraction = (fPoint + nAuthoredOrigin) / static_cast<float>(nAuthoredSize);
+    return fFraction * nFixedSize - nFixedOrigin - fPoint;
+}
+
 // 0x10AB5AEC in FUN_10AB59A0's per-page block. ESI Package, EBX context, EDI display stack,
 // EBP page index.
 static void ApplyCanvas(SafetyHookContext& regs)
@@ -520,8 +544,25 @@ static void ApplyCanvas(SafetyHookContext& regs)
 
     fContentCentre = (authored.nWidth - 2 * authored.nOriginX) * 0.5f;
     bWidescreenLayout = IsWidescreenAuthored(authored);
-    fDeltaLeft = -(fixed.nWidth - (bWidescreenLayout ? nDesignWidthLeft : nDesignWidthLeftSD)) * 0.5f;
-    fDeltaRight = (fixed.nWidth - (bWidescreenLayout ? nDesignWidthRight : nDesignWidthRightSD)) * 0.5f;
+    const bool bConsole = bConsoleOffsets.load(std::memory_order_relaxed);
+    if (bConsole)
+    {
+        fDeltaLeft = -(fixed.nWidth - (bWidescreenLayout ? nDesignWidthLeft : nDesignWidthLeftSD)) * 0.5f;
+        fDeltaRight = (fixed.nWidth - (bWidescreenLayout ? nDesignWidthRight : nDesignWidthRightSD)) * 0.5f;
+        fDeltaTop = static_cast<float>(nShiftTop);
+        fDeltaBottom = static_cast<float>(nShiftBottom);
+        fDeltaBottomRight = static_cast<float>(nShiftBottomRight);
+    }
+    else
+    {
+        const float fLeft = bWidescreenLayout ? fLeftExtreme : fLeftExtremeSD;
+        const float fRight = bWidescreenLayout ? fRightExtreme : fRightExtremeSD;
+        fDeltaLeft = VanillaDelta(fLeft, authored.nOriginX, authored.nWidth, fixed.nOriginX, fixed.nWidth);
+        fDeltaRight = VanillaDelta(fRight, authored.nOriginX, authored.nWidth, fixed.nOriginX, fixed.nWidth);
+        fDeltaTop = VanillaDelta(fTopExtreme, authored.nOriginY, authored.nHeight, fixed.nOriginY, fixed.nHeight);
+        fDeltaBottom = VanillaDelta(fBottomExtreme, authored.nOriginY, authored.nHeight, fixed.nOriginY, fixed.nHeight);
+        fDeltaBottomRight = fDeltaBottom;
+    }
 
     // Those pixel counts in corrected-canvas units; the canvas is fitted to frame height.
     const float fUnitsPerPixel = static_cast<float>(fixed.nHeight) / fReferencePixelHeight;
@@ -531,9 +572,17 @@ static void ApplyCanvas(SafetyHookContext& regs)
     const float fRightReference = bWidescreenOverlay ? fOverlayRightReference : fOverlayRightReferenceSD;
     fOverlayRightZone = bWidescreenOverlay ? fOverlayRightZoneMin : fOverlayRightZoneMinSD;
 
-    fOverlayDeltaLeft = fOverlayLeftPixels * fUnitsPerPixel - fFixedOriginX - fLeftReference;
-    fOverlayDeltaRight = static_cast<float>(fixed.nWidth) - fOverlayRightPixels * fUnitsPerPixel
-        - fFixedOriginX - fRightReference;
+    if (bConsole)
+    {
+        fOverlayDeltaLeft = fOverlayLeftPixels * fUnitsPerPixel - fFixedOriginX - fLeftReference;
+        fOverlayDeltaRight = static_cast<float>(fixed.nWidth) - fOverlayRightPixels * fUnitsPerPixel
+            - fFixedOriginX - fRightReference;
+    }
+    else
+    {
+        fOverlayDeltaLeft = VanillaDelta(fLeftReference, authored.nOriginX, authored.nWidth, fixed.nOriginX, fixed.nWidth);
+        fOverlayDeltaRight = VanillaDelta(fRightReference, authored.nOriginX, authored.nWidth, fixed.nOriginX, fixed.nWidth);
+    }
 
     fAuthoredCanvasWidth = static_cast<float>(authored.nWidth);
     fAuthoredCanvasHeight = static_cast<float>(authored.nHeight);
@@ -680,16 +729,18 @@ static void ShiftQuad(SafetyHookContext& regs)
 
     float fDeltaY = 0.0f;
     if (nBandY < 0)
-        fDeltaY = static_cast<float>(nShiftTop);
+        fDeltaY = fDeltaTop;
     else if (nBandY > 0)
-        fDeltaY = static_cast<float>((nBandX > 0) ? nShiftBottomRight : nShiftBottom);
+        fDeltaY = (nBandX > 0) ? fDeltaBottomRight : fDeltaBottom;
 
-    if (nBandX < 0 && nBandY > 0 && fGroupY < nDiamondZoneMax)
+    // Diamond and call icon trims match console only.
+    const bool bConsoleTrims = bConsoleOffsets.load(std::memory_order_relaxed) && nBandY > 0;
+    if (bConsoleTrims && nBandX < 0 && fGroupY < nDiamondZoneMax)
     {
         fDeltaX += nDiamondShiftX;
         fDeltaY += nDiamondShiftY;
     }
-    else if (nBandX > 0 && nBandY > 0 && fGroupY < nCallIconZoneMax)
+    else if (bConsoleTrims && nBandX > 0 && fGroupY < nCallIconZoneMax)
     {
         fDeltaX += nCallIconShiftX;
         fDeltaY += nCallIconShiftY;
@@ -775,6 +826,8 @@ public:
     {
         JackalFix::onDuniaInitEvent() += []()
         {
+            ApplyAndWatch([]() { bConsoleOffsets = JackalFixSettings.GetInt(PREF_HUDOFFSETS) == 0; });
+
             // 0x1032D910.
             auto displayPattern = dunia_pattern("33 C0 39 05 ? ? ? ? 74 09 A1 ? ? ? ? 83 C0 14 C3");
 

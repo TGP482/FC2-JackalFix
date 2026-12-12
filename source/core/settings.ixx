@@ -60,6 +60,7 @@ export enum Pref
     PREF_BLINKINGITEMS,
     PREF_HITINDICATORS,
     PREF_HUDFADEOUT,
+    PREF_HUDOFFSETS,
     PREF_PREDECESSORTAPES,
     PREF_MACHETES,
     PREF_DEBUGINVINCIBILITY,
@@ -185,6 +186,9 @@ private:
 
         // -2 never shows the HUD, -1 never fades it, 0 keeps the game's own delay, above that seconds.
         mPrefs[PREF_HUDFADEOUT] = ReadInt(iniReader, "Gameplay", "HudFadeOut", 0, -2, 60);
+
+        // 0 console, 1 PC.
+        mPrefs[PREF_HUDOFFSETS] = ReadInt(iniReader, "Gameplay", "HudOffsets", 0, 0, 1);
 
         mPrefs[PREF_MOUSELOOKSENSITIVITY] =
             ReadOptionalFloat(iniReader, "Gameplay", "MouseLookSensitivity", 1.0f, 0.01f, 5.0f);

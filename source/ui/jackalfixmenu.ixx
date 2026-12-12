@@ -390,6 +390,9 @@ static const int     SkipTutorialsValues[]{ 0, 1, 2 };
 static const wchar_t* const SkipTutorialsLabels[]{ L"Off", L"Pop-ups", L"Pop-ups and hints" };
 
 // 0 sits where the stock 3s falls, and leaves the HUD data's own value alone.
+static const int     HudOffsetsValues[]{ 0, 1 };
+static const wchar_t* const HudOffsetsLabels[]{ L"Console", L"PC" };
+
 static const int     HudFadeOutValues[]{ -2, 1, 2, 0, 5, 8, 10, 15, 20, 30, 60, -1 };
 static const wchar_t* const HudFadeOutLabels[]{ L"HUD Always Hidden", L"1s", L"2s", L"3s (Default)", L"5s", L"8s",
                                                 L"10s", L"15s", L"20s", L"30s", L"60s", L"HUD Always Visible" };
@@ -458,6 +461,7 @@ static const MenuRow GameplayRows[]
     Boolean(L"Hit Indicators",    PREF_HITINDICATORS,    "Gameplay", "HitIndicators"),
     Boolean(L"Custom Binds",      PREF_CUSTOMBINDS,      "Gameplay", "CustomBinds"),
     Enumeration(L"HUD Fade Out", PREF_HUDFADEOUT, "Gameplay", "HudFadeOut", HudFadeOutValues, HudFadeOutLabels),
+    Enumeration(L"HUD Offsets", PREF_HUDOFFSETS, "Gameplay", "HudOffsets", HudOffsetsValues, HudOffsetsLabels),
 };
 
 // Hundredths and "%g": "%d" handed a double prints 0. Steps of one, with the default as a stop too.
@@ -671,6 +675,7 @@ static const PrefDefault PrefDefaults[]
     { PREF_BLINKINGITEMS,           1   },
     { PREF_HITINDICATORS,           1   },
     { PREF_CUSTOMBINDS,             1   },
+    { PREF_HUDOFFSETS,              0   },
 
     { PREF_FIELDOFVIEW,             9131 }, // 91.31
     { PREF_VIEWMODELFIELDOFVIEW,    7500 }, // 75.00

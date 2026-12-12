@@ -80,6 +80,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Hit Indicators** - Toggles the directional hit indicators.
 - **Custom Binds** - Adds Inspect Weapon, Holster Weapon, Walk and Look Back binds to the Controls page. Hold reload to inspect, hold a weapon switch button to holster on controller.
 - **HUD Fade Out** - Sets how many seconds the health, ammo and equipment counters stay up before fading out, or keeps them always visible, or always hidden.
+- **HUD Offsets** - Places the HUD at the Xbox 360 positions (Console) or the original PC positions (PC).
 
 ### Field of View
 - **Field of View** - Adjusts the base gameplay field of view.
