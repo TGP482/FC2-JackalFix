@@ -12,16 +12,17 @@ import inputdevice;
 static constexpr uintptr_t nControllerPawn = 0x20;
 static constexpr uintptr_t nPawnStateBlock = 0x10;
 
-// Input state is what the frame requested and is cleared every frame; current state is what the
-// pawn is actually doing.
+// Input state is what the frame requested.
 static constexpr uintptr_t nInputState = 0x140;
-static constexpr uintptr_t nCurrentState = 0x2D0;
 static constexpr uintptr_t nStateFlags = 0x04;
 
 // Aim and sprint are hold-to-use: the down and up actions set and clear these bits, and sprint up
 // also ends the run.
 static constexpr uint8_t nIronsightFlag = 0x08;
 static constexpr uint8_t nSprintFlag = 0x40;
+
+// Movement component forward axis.
+static constexpr uintptr_t nMoveForward = 0x08;
 
 static bool bAimToggle = false;
 static bool bAimToggleController = false;
@@ -79,7 +80,7 @@ static void OnPress(ToggleState& state, bool bEnabled)
 }
 
 // True to skip the engine's button-up handling.
-static bool OnRelease(ToggleState& state, bool bEnabled, bool bMayLatch)
+static bool OnRelease(ToggleState& state, bool bEnabled)
 {
     if (!bEnabled)
     {
@@ -99,7 +100,7 @@ static bool OnRelease(ToggleState& state, bool bEnabled, bool bMayLatch)
         return false;
     }
 
-    state.bEngaged = bMayLatch && (GetTickCount64() - state.nPressTime) <= nTapTime;
+    state.bEngaged = (GetTickCount64() - state.nPressTime) <= nTapTime;
 
     return state.bEngaged;
 }
@@ -132,7 +133,7 @@ public:
 
                 static auto AimReleaseHook = safetyhook::create_mid(aimReleasePattern.get_first(2), [](SafetyHookContext& regs)
                 {
-                    auto bSuppress = OnRelease(AimState, IsPadActiveDevice() ? bAimToggleController : bAimToggle, true);
+                    auto bSuppress = OnRelease(AimState, IsPadActiveDevice() ? bAimToggleController : bAimToggle);
 
                     if (bSuppress)
                         regs.eip = nAimReleaseJoin;
@@ -156,12 +157,7 @@ public:
 
                 static auto SprintReleaseHook = safetyhook::create_mid(sprintReleasePattern.get_first(2), [](SafetyHookContext& regs)
                 {
-                    // Tapping while standing still would arm a sprint that never ends.
-                    auto nBlock = StateBlock(regs.esi);
-                    auto bSprinting = nBlock != 0
-                        && (*(uint8_t*)(nBlock + nCurrentState + nStateFlags) & nSprintFlag) != 0;
-
-                    auto bSuppress = OnRelease(SprintState, !IsPadActiveDevice() && bSprintToggle, bSprinting);
+                    auto bSuppress = OnRelease(SprintState, !IsPadActiveDevice() && bSprintToggle);
 
                     if (bSuppress)
                         regs.eip = nSprintReleaseJoin;
@@ -194,14 +190,30 @@ public:
                     if (!SprintState.bEngaged)
                         return;
 
-                    auto nBlock = StateBlock(regs.esi);
+                    if ((regs.eax & 0xFF) == 0 || StateBlock(regs.esi) == 0)
+                        Reset(SprintState);
+                });
+            }
 
-                    // The run ended on its own; sprinting again takes another tap.
-                    if ((regs.eax & 0xFF) == 0 || nBlock == 0
-                        || (*(uint8_t*)(nBlock + nCurrentState + nStateFlags) & nSprintFlag) == 0)
+            // Movement update: the sprint request clears every frame, so a latched toggle sets it again.
+            if (auto* pMoveUpdate = dunia_find("80 7B 50 00 F3 0F 10 97 B0 00 00 00"))
+            {
+                static auto SprintRequestHook = safetyhook::create_mid(pMoveUpdate, [](SafetyHookContext& regs)
+                {
+                    if (!SprintState.bEngaged)
+                        return;
+
+                    auto* pInputFlags = reinterpret_cast<uint8_t*>(regs.edi + nStateFlags);
+                    auto fForward = *reinterpret_cast<float*>(regs.esi + nMoveForward);
+
+                    // Stopping or aiming drops the toggle, so it never waits armed.
+                    if (fForward <= 0.0f || (*pInputFlags & nIronsightFlag) != 0)
                     {
                         Reset(SprintState);
+                        return;
                     }
+
+                    *pInputFlags |= nSprintFlag;
                 });
             }
         };
