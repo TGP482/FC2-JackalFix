@@ -15,6 +15,7 @@ import borderless;    // game window, for measuring render resolution percentage
 import renderconfig;  // the game's own quality presets
 import debug;         // network session state, which locks the debug rows
 import custombinds;   // the key capture, which must not also back out
+import inputdevice;   // forgets the held right button after a back
 
 static constexpr ptrdiff_t nPageList          = 0x0C;  // row list widget
 static constexpr ptrdiff_t nPageDocument      = 0x14;  // page's MAGMA document
@@ -3379,16 +3380,14 @@ static void __fastcall BuildEntries(void* pPage, void* pEdx)
     AddEntry(pPage, nullptr, L"Jackal Fix Options", pDelegate != nullptr, pDelegate);
 }
 
-// Menu controls: Backspace and the right mouse button back out of a page, like Escape. Only when the
-// page leaves them unhandled, so a name field still deletes and a widget that takes the right button keeps it.
+// Menu controls: Backspace and the right mouse button back out of a page, like Escape. Backspace only when
+// the page leaves it unhandled, so a name field still deletes. The right button tries the Escape first, since
+// pages take every button as a click. Gameplay keeps both because no page takes the Escape there.
 
 // UI key codes are virtual keys: FUN_104F1A90 maps kb backspace to 8 and mouse rb to button 2.
 static constexpr uint32_t nUiKeyBackspace = VK_BACK;
 static constexpr uint32_t nUiKeyEscape = VK_ESCAPE;
 static constexpr uint32_t nUiRightButton = 2;
-
-// The screen manager's per device cursor bits, clear outside the menus.
-static constexpr ptrdiff_t nCursorEnabledMask = 0x29;
 
 // Key event as FUN_104F0FB0 builds it.
 struct UiKeyEvent
@@ -3424,22 +3423,13 @@ static SafetyHookInline UiPointerDownHook{};
 // One Escape a press: held Backspace repeats through the same dispatch.
 static bool bBackspaceHeld = false;
 
-static bool IsMenuCursorShown(uint8_t* pManager, uint8_t nDevice)
-{
-    return (pManager[nCursorEnabledMask] & (1u << nDevice)) != 0;
-}
-
-static bool WantsMenuBack(uint8_t* pManager, uint8_t nDevice)
-{
-    return IsMenuCursorShown(pManager, nDevice) && !IsBindJustCaptured();
-}
-
 // A whole tap, since pages back out on either edge.
-static void SendMenuEscape(uint8_t* pManager, void* pEdx, uint8_t nDevice)
+static bool SendMenuEscape(uint8_t* pManager, void* pEdx, uint8_t nDevice)
 {
     UiKeyEvent escape{ nUiKeyEscape, 0, nDevice, 0, 0, 1 };
-    UiKeyDownHook.fastcall<char>(pManager, pEdx, &escape);
-    UiKeyUpHook.fastcall<char>(pManager, pEdx, &escape);
+    auto bDown = UiKeyDownHook.fastcall<char>(pManager, pEdx, &escape) != 0;
+    auto bUp = UiKeyUpHook.fastcall<char>(pManager, pEdx, &escape) != 0;
+    return bDown || bUp;
 }
 
 static char __fastcall UiKeyDown(uint8_t* pManager, void* pEdx, UiKeyEvent* pEvent)
@@ -3449,11 +3439,10 @@ static char __fastcall UiKeyDown(uint8_t* pManager, void* pEdx, UiKeyEvent* pEve
         return bHandled;
 
     bBackspaceHeld = true;
-    if (!WantsMenuBack(pManager, pEvent->nDevice))
+    if (IsBindJustCaptured())
         return bHandled;
 
-    SendMenuEscape(pManager, pEdx, pEvent->nDevice);
-    return 1;
+    return SendMenuEscape(pManager, pEdx, pEvent->nDevice);
 }
 
 static char __fastcall UiKeyUp(uint8_t* pManager, void* pEdx, UiKeyEvent* pEvent)
@@ -3466,12 +3455,15 @@ static char __fastcall UiKeyUp(uint8_t* pManager, void* pEdx, UiKeyEvent* pEvent
 
 static char __fastcall UiPointerDown(uint8_t* pManager, void* pEdx, UiPointerEvent* pEvent)
 {
-    auto bHandled = UiPointerDownHook.fastcall<char>(pManager, pEdx, pEvent);
-    if (bHandled || pEvent->nButton != nUiRightButton || !WantsMenuBack(pManager, pEvent->nDevice))
-        return bHandled;
+    // The bind capture runs before the UI, so a right button it just took is already marked.
+    if (pEvent->nButton == nUiRightButton && !IsBindJustCaptured() && SendMenuEscape(pManager, pEdx, pEvent->nDevice))
+    {
+        // Still held when the menu closes, and the driver replays held buttons, which would aim.
+        ForgetHeldRightButton();
+        return 1;
+    }
 
-    SendMenuEscape(pManager, pEdx, pEvent->nDevice);
-    return 1;
+    return UiPointerDownHook.fastcall<char>(pManager, pEdx, pEvent);
 }
 
 static void InstallMenuControls()

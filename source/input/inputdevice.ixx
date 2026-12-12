@@ -40,6 +40,7 @@ static constexpr size_t nMouseY = 1;
 static constexpr size_t nMouseWheel = 2;
 static constexpr ptrdiff_t nMouseButtons = 0x0C;
 static constexpr int32_t nMouseButtonCount = 8;
+static constexpr int32_t nRightMouseButton = 1;
 static constexpr int32_t nKeyboardKeyCount = 256;
 
 // sizeof(XINPUT_GAMEPAD): buttons, triggers and both sticks.
@@ -109,6 +110,18 @@ static void KeepBlockedButton(int32_t nButton, bool bPressed)
         nBlockedButtons |= nBit;
     else
         nBlockedButtons &= ~nBit;
+}
+
+// The mouse driver's last reported state per button. Its vtable +0x10 replays a press for every one
+// still set when the input context changes, such as a menu closing.
+static constexpr ptrdiff_t nDriverButtonsHeld = 0x24;
+static std::atomic<uint8_t*> pMouseDriver = nullptr;
+
+// The physical release then matches the cleared byte, so no event follows either.
+export void ForgetHeldRightButton()
+{
+    if (auto* pDriver = pMouseDriver.load())
+        pDriver[nDriverButtonsHeld + nRightMouseButton] = 0;
 }
 
 // Buttons the pad driver keeps this frame. A/B become UI Enter/Escape before a nav bar prompt can
@@ -230,6 +243,8 @@ public:
             {
                 static auto MouseButtonHook = safetyhook::create_mid(pMouseButton, [](SafetyHookContext& regs)
                 {
+                    pMouseDriver = reinterpret_cast<uint8_t*>(regs.ecx);
+
                     auto pFrameState = *reinterpret_cast<uint8_t**>(regs.esp + 8);
                     auto nButton = *reinterpret_cast<int32_t*>(regs.esp + 0xC);
 
