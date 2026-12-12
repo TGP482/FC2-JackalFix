@@ -14,11 +14,12 @@ export module shadowfilter;
 import common;
 import dunia;
 import logging;
+import settings;
 import shadowresolution;
 
 // The sun shadow receivers filter with eight compare taps at fixed texel offsets, so the penumbra shrinks past
 // the 2048 cascade. Receivers are rewritten on creation: the taps keep their 2048 spacing and each spreads over
-// four samples.
+// four samples. Shadow Filtering's sharp setting samples the kernel centre alone.
 
 using Tokens = std::vector<uint32_t>;
 
@@ -38,6 +39,7 @@ static constexpr uint32_t nOpMul = 56;
 static constexpr uint32_t nOpResInfo = 61;
 static constexpr uint32_t nOpSampleCmpLevelZero = 71;
 static constexpr uint32_t nOpSqrt = 75;
+static constexpr uint32_t nOpDclConstantBuffer = 89;
 static constexpr uint32_t nOpDclTemps = 104;
 
 // Opcode token: opcode in bits 0..10, length in 24..30.
@@ -56,7 +58,12 @@ static constexpr uint32_t nSwizzleMode = 1u << 2;
 static constexpr uint32_t nTypeTemp = 0;
 static constexpr uint32_t nTypeImmediate = 4;
 static constexpr uint32_t nTypeResource = 7;
+static constexpr uint32_t nTypeConstantBuffer = 8;
 static constexpr uint32_t nOneIndex = 1u << 20;
+static constexpr uint32_t nTwoIndices = 2u << 20;
+
+// The slot the receivers read the filter mode from, past the engine's own.
+static constexpr uint32_t nFilterSlot = 13;
 
 // DXBC container header.
 static constexpr size_t nChecksumOffset = 4;
@@ -67,6 +74,10 @@ static constexpr size_t nChunkTableOffset = 32;
 
 // The cascade size the stock kernel was tuned at.
 static constexpr float fStockCascade = 2048.0f;
+
+// ShadowFiltering: 0 sharp, 1 soft.
+static constexpr int32_t nFilterSharp = 0;
+static std::atomic<int32_t> nShadowFiltering{ 1 };
 
 // The stock kernel, in texels.
 struct TexelOffset
@@ -205,6 +216,12 @@ static Tokens Resource(uint32_t nSlot, const char* szSwizzle)
     return { nFourComponents | nSwizzleMode | (Swizzle(szSwizzle) << 4) | (nTypeResource << 12) | nOneIndex, nSlot };
 }
 
+static Tokens FilterMode()
+{
+    return { nFourComponents | nSwizzleMode | (Swizzle("xxxx") << 4) | (nTypeConstantBuffer << 12) | nTwoIndices,
+             nFilterSlot, 0 };
+}
+
 static uint32_t Bits(float f)
 {
     uint32_t n;
@@ -308,6 +325,14 @@ static bool IsKernelOffset(uint32_t nExtendedToken, TexelOffset& offset)
 // a: 2048 tap step in xy, then the sub sample spread in zw. b: tap centre in xy, sample in zw. c: samples.
 static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_t c)
 {
+    const auto shadow = Resource(tap.nResource, "xxxx");
+
+    // Sharp: the kernel centre, which is the tap's own coordinate without its offset.
+    Emit(out, nOpLt, { Dst(b, "w"), Literal(0.5f), FilterMode() });
+    Emit(out, nOpIf | nIfNonZero, { Src(b, "wwww") });
+    Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), tap.coord, shadow, tap.sampler, tap.ref });
+    Emit(out, nOpElse, {});
+
     // Cascade size from the atlas: a row of three or the 2x2 grid, so min(height, width / 2).
     Emit(out, nOpResInfo, { Dst(a, "xy"), Scalar(0.0f), Resource(tap.nResource, "xyzw") });
     Emit(out, nOpMul, { Dst(a, "z"), Src(a, "xxxx"), Literal(0.5f) });
@@ -327,7 +352,6 @@ static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_
     const auto fy = static_cast<float>(tap.offset.y);
     Emit(out, nOpMad, { Dst(b, "xy"), Literal(fx, fy, 0.0f, 0.0f), Src(a, "xyxx"), tap.coord });
 
-    const auto shadow = Resource(tap.nResource, "xxxx");
     Emit(out, nOpLt, { Dst(b, "z"), Literal(0.0f), Src(a, "wwww") });
     Emit(out, nOpIf | nIfNonZero, { Src(b, "zzzz") });
 
@@ -344,6 +368,7 @@ static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_
 
     Emit(out, nOpElse, {});
     Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), Src(b, "xyxx"), shadow, tap.sampler, tap.ref });
+    Emit(out, nOpEndIf, {});
     Emit(out, nOpEndIf, {});
 
     Emit(out, nOpMov, { tap.dst, Src(c, "xxxx") });
@@ -377,8 +402,17 @@ static bool RewriteProgram(const Tokens& t, Tokens& out)
         if (nLength == 0 || i + nLength > t.size())
             return false;
 
+        if (nOpcode == nOpDclConstantBuffer && i + 2 < t.size() && t[i + 2] == nFilterSlot)
+            return false;
+
+        // The filter mode buffer is declared with the others, ahead of the temps.
         if (nOpcode == nOpDclTemps)
+        {
+            const uint32_t nOperand = nFourComponents | nSwizzleMode | (Swizzle("xyzw") << 4)
+                | (nTypeConstantBuffer << 12) | nTwoIndices;
+            Emit(out, nOpDclConstantBuffer, { { nOperand, nFilterSlot, 1 } });
             nTempsAt = out.size() + 1;
+        }
 
         Tap tap;
         const bool bKernelTap = nOpcode == nOpSampleCmpLevelZero && (t[i] & nExtended) && nTempsAt != 0
@@ -496,6 +530,29 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
     return CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pCode, nSize, ppShader);
 }
 
+static ID3D10Buffer* pFilterBuffer = nullptr;
+static int32_t nBufferedFilter = -1;
+
+// Bound every frame; an unbound slot reads zero, which is soft.
+static void UpdateFilterBuffer(ID3D10Device* pDevice)
+{
+    if (pFilterBuffer == nullptr)
+    {
+        const D3D10_BUFFER_DESC desc{ 16, D3D10_USAGE_DEFAULT, D3D10_BIND_CONSTANT_BUFFER, 0, 0 };
+        if (FAILED(pDevice->CreateBuffer(&desc, nullptr, &pFilterBuffer)))
+            return;
+    }
+
+    const int32_t nFilter = nShadowFiltering.load(std::memory_order_relaxed);
+    if (nFilter != nBufferedFilter)
+    {
+        const float Mode[4]{ nFilter == nFilterSharp ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+        pDevice->UpdateSubresource(pFilterBuffer, 0, nullptr, Mode, 0, 0);
+        nBufferedFilter = nFilter;
+    }
+    pDevice->PSSetConstantBuffers(nFilterSlot, 1, &pFilterBuffer);
+}
+
 // FUN_10421620, past every device creation path. EDI = renderer.
 static void DeviceCreated(SafetyHookContext& regs)
 {
@@ -546,6 +603,7 @@ static constexpr uint32_t nModNegate = 1;
 static constexpr uint32_t nMaxTemps = 32;
 
 // Constants the rewritten receivers read, above anything the game uses. One constant register per instruction.
+static constexpr uint32_t nModeConst = 221;   // sharp, 0, 0, 0
 static constexpr uint32_t nCornerConst = 222; // spread x, -spread y, 0.25, 0
 static constexpr uint32_t nSpreadConst = 223; // spread x, spread y, k, 1
 
@@ -661,7 +719,7 @@ static Usage ScanUsage(const Tokens& t, const std::vector<Instruction>& program)
         if (in.nOpcode == nOpDcl || in.nOpcode == nOpDef || in.nOpcode == nOpDefi || in.nOpcode == nOpDefb)
         {
             const uint32_t nParam = t[in.nAt + (in.nOpcode == nOpDcl ? 2 : 1)];
-            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nCornerConst)
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nModeConst)
                 usage.bSafe = false;
             continue;
         }
@@ -672,7 +730,7 @@ static Usage ScanUsage(const Tokens& t, const std::vector<Instruction>& program)
                 usage.bSafe = false;
             if (TypeOf(nParam) == nTypeTemp)
                 usage.nTemps = (std::max)(usage.nTemps, (nParam & 0x7FF) + 1);
-            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nCornerConst)
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nModeConst)
                 usage.bSafe = false;
         }
     }
@@ -800,6 +858,13 @@ static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const 
     const uint32_t nZero = Const(nCornerConst, "wwww");
     const uint32_t nQuarter = Const(nCornerConst, "zzzz");
 
+    // Sharp: the base alone, which is the kernel centre.
+    Emit(out, nOpIfc | nIfGreater, { Const(nModeConst, "xxxx"), Const(nModeConst, "yyyy") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), Temp(r.b, "xyzw") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
+    Emit(out, nOpTexldl, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.q, "xyzw"), nSampler });
+    Emit(out, nOpElse, {});
+
     Emit(out, nOpIfc | nIfGreater, { Const(nSpreadConst, "zzzz"), Const(nSpreadConst, "wwww") });
 
     // The game's step is the atlas texel, times a per cascade scale some receivers apply; k brings it to 2048.
@@ -827,6 +892,7 @@ static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const 
     Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), Temp(c, "xyzw") });
     Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
     Emit(out, nOpTexldl, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.q, "xyzw"), nSampler });
+    Emit(out, nOpEndIf, {});
     Emit(out, nOpEndIf, {});
 
     Emit(out, nOpMov, { nDst, Temp(r.a, "xyzw") });
@@ -927,24 +993,26 @@ static void DeviceCreated(SafetyHookContext& regs)
     bHooked = true;
 }
 
-// Left at zero until the first sun pass, which keeps every receiver on its stock tap.
+// The spread rows stay zero until the first sun pass, which keeps the soft receivers on their stock tap.
 static void UpdateConstants(IDirect3DDevice9* pDevice)
 {
     const auto fCascade = static_cast<float>(JackalFixSunCascadeSize());
-    if (fCascade == 0.0f)
-        return;
+    const bool bSharp = nShadowFiltering.load(std::memory_order_relaxed) == nFilterSharp;
 
-    const float k = (std::max)(fCascade / fStockCascade, 1.0f);
-    const float fSpread = std::sqrt((k * k - 1.0f) / 6.0f);
-    const float fSpreadX = fSpread / (fCascade * fCascadesWide);
-    const float fSpreadY = fSpread / fCascade;
-
-    const float Constants[2][4]
+    float Constants[3][4]{ { bSharp ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f } };
+    if (fCascade > 0.0f)
     {
-        { fSpreadX, -fSpreadY, 0.25f, 0.0f },
-        { fSpreadX, fSpreadY, k, 1.0f },
-    };
-    pDevice->SetPixelShaderConstantF(nCornerConst, &Constants[0][0], 2);
+        const float k = (std::max)(fCascade / fStockCascade, 1.0f);
+        const float fSpread = std::sqrt((k * k - 1.0f) / 6.0f);
+        const float fSpreadX = fSpread / (fCascade * fCascadesWide);
+        const float fSpreadY = fSpread / fCascade;
+
+        const float Corner[4]{ fSpreadX, -fSpreadY, 0.25f, 0.0f };
+        const float Spread[4]{ fSpreadX, fSpreadY, k, 1.0f };
+        std::memcpy(Constants[1], Corner, sizeof(Corner));
+        std::memcpy(Constants[2], Spread, sizeof(Spread));
+    }
+    pDevice->SetPixelShaderConstantF(nModeConst, &Constants[0][0], 3);
 }
 
 }
@@ -956,6 +1024,8 @@ public:
     {
         JackalFix::onDuniaInitEvent() += []()
         {
+            BindInt(nShadowFiltering, PREF_SHADOWFILTERING);
+
             if (auto* p = dunia_find("8B 47 38 50 8B CF E8 ? ? ? ? 8B CF E8 ? ? ? ? 6A 00 6A 74 E8"))
                 DeviceCreatedHook = safetyhook::create_mid(p, DeviceCreated);
             else
@@ -971,6 +1041,12 @@ public:
         {
             if (pDevice)
                 dx9::UpdateConstants(static_cast<IDirect3DDevice9*>(pDevice));
+        };
+
+        JackalFix::onFrameEndDX10Event() += [](void* pDevice, void*)
+        {
+            if (pDevice)
+                UpdateFilterBuffer(static_cast<ID3D10Device*>(pDevice));
         };
     }
 } ShadowFilter;

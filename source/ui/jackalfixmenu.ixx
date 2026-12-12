@@ -383,6 +383,9 @@ static const wchar_t* const MaxFrameRateLabels[]{ L"30Hz", L"60Hz", L"75Hz", L"9
 static const int     AnisotropyValues[]{ 0, 2, 4, 8, 16 };
 static const wchar_t* const AnisotropyLabels[]{ L"Default", L"2x", L"4x", L"8x", L"16x" };
 
+static const int     ShadowFilteringValues[]{ 0, 1 };
+static const wchar_t* const ShadowFilteringLabels[]{ L"Sharp", L"Soft (Default)" };
+
 static const int     BeyondUltraValues[]{ 0, 1, 2, 3 };
 static const wchar_t* const BeyondUltraLabels[]{ L"Default", L"2x", L"4x", L"Max draw distance" };
 
@@ -439,6 +442,8 @@ static const MenuRow GraphicsRows[]
     Boolean(L"Improved Utilisation", PREF_UTILISATION, "Graphics", "ImprovedUtilisation"),
     Enumeration(L"Anisotropic Filtering", PREF_ANISOTROPICFILTERING, "Graphics", "AnisotropicFiltering",
                 AnisotropyValues, AnisotropyLabels),
+    Enumeration(L"Shadow Filtering", PREF_SHADOWFILTERING, "Graphics", "ShadowFiltering",
+                ShadowFilteringValues, ShadowFilteringLabels),
     Boolean(L"Rim Lighting", PREF_RIMLIGHTING, "Graphics", "RimLighting"),
     Boolean(L"Sprint And Aim Blur", PREF_SPRINTAIMBLUR, "Graphics", "SprintAimBlur"),
     Range  (L"Saturation", PREF_SATURATION, "Graphics", "Saturation", VALUE_FLOAT, 0, 100, 5, 100.0f, L"%.2f"),
@@ -674,6 +679,7 @@ static const PrefDefault PrefDefaults[]
     { PREF_FPSCOUNTER,              0   },
 
     { PREF_ANISOTROPICFILTERING,    16  },
+    { PREF_SHADOWFILTERING,         1   },
     { PREF_RIMLIGHTING,             1   },
     { PREF_SPRINTAIMBLUR,           1   },
     { PREF_SATURATION,              50  }, // 0.50

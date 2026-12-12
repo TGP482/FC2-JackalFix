@@ -39,6 +39,7 @@ export enum Pref
     PREF_PAUSEONFOCUSLOSS,
     PREF_MAXFRAMERATE,
     PREF_ANISOTROPICFILTERING,
+    PREF_SHADOWFILTERING,
     PREF_RIMLIGHTING,
     PREF_SPRINTAIMBLUR,
     PREF_SATURATION,
@@ -160,6 +161,7 @@ private:
     {
         mPrefs[PREF_UTILISATION] = ReadInt(iniReader, "Graphics", "ImprovedUtilisation", 1, 0, 1);
         mPrefs[PREF_ANISOTROPICFILTERING] = ReadInt(iniReader, "Graphics", "AnisotropicFiltering", 16, 0, 16);
+        mPrefs[PREF_SHADOWFILTERING] = ReadInt(iniReader, "Graphics", "ShadowFiltering", 1, 0, 1);
         mPrefs[PREF_RIMLIGHTING] = ReadInt(iniReader, "Graphics", "RimLighting", 1, 0, 1);
         mPrefs[PREF_SPRINTAIMBLUR] = ReadInt(iniReader, "Graphics", "SprintAimBlur", 1, 0, 1);
         mPrefs[PREF_SATURATION] = std::clamp(iniReader.ReadFloat("Graphics", "Saturation", 0.5f), 0.0f, 4.0f);

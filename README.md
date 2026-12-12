@@ -42,6 +42,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 </div>
 
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures instead of using the game's inconsistent defaults.
+- **Shadow Filtering** - 
 - **Rim Lighting** - Toggles the rim lighting glow on the edges of characters, mainly visible at night.
 - **Sprint And Aim Blur** - Toggles the screen blur while sprinting and while aiming down sights.
 - **Saturation** - Adjust the saturation levels from the game's 0.5 default, range: 0.0 - 1.0.
