@@ -455,8 +455,7 @@ static const MenuRow GameplayRows[]
     Enumeration(L"HUD Fade Out", PREF_HUDFADEOUT, "Gameplay", "HudFadeOut", HudFadeOutValues, HudFadeOutLabels),
 };
 
-// Hundredths and "%g": "%d" handed a double prints 0, and the ini may hold 91.35. Steps of one,
-// with the ini's own value kept wherever it falls between two.
+// Hundredths and "%g": "%d" handed a double prints 0. Steps of one, with the default as a stop too.
 static const MenuRow FieldOfViewRows[]
 {
     Heading(L"FIELD OF VIEW"),
@@ -1680,18 +1679,11 @@ static int SettingToRow(const MenuRow& row)
     return JackalFixSettings.GetInt(row.nPref);
 }
 
-// Applied for the session, never written: a hand-set FOV is rarely one a row can offer, and writing
-// the row's choice would replace it with no way back.
+// Applied for the session, never written: the render pair, or each move becomes the base for the next.
 static bool IsSessionOnly(Pref nPref)
 {
     switch (nPref)
     {
-    case PREF_FIELDOFVIEW:
-    case PREF_VIEWMODELFIELDOFVIEW:
-    case PREF_IRONSIGHTFIELDOFVIEW:
-    case PREF_VEHICLEFIELDOFVIEW:
-
-    // Same for the render pair, or each move becomes the base for the next.
     case PREF_INTERNALRESOLUTIONX:
     case PREF_INTERNALRESOLUTIONY:
         return true;
@@ -1740,15 +1732,27 @@ static int FileToRow(const MenuRow& row)
     return JackalFixSettings.GetFileInt(row.nPref);
 }
 
-// The value the row shipped with, or the setting as it stands if the mod declares no default.
-static int DefaultForRow(const MenuRow& row)
+static const PrefDefault* FindDefault(Pref nPref)
 {
     for (const auto& entry : PrefDefaults)
     {
-        if (entry.nPref == row.nPref)
-            return entry.nValue;
+        if (entry.nPref == nPref)
+            return &entry;
     }
-    return SettingToRow(row);
+    return nullptr;
+}
+
+// The value the row shipped with, or the setting as it stands if the mod declares no default.
+static int DefaultForRow(const MenuRow& row)
+{
+    const auto* pDefault = FindDefault(row.nPref);
+    return pDefault != nullptr ? pDefault->nValue : SettingToRow(row);
+}
+
+static bool IsDefaultStep(const MenuRow& row, int nValue)
+{
+    const auto* pDefault = FindDefault(row.nPref);
+    return pDefault != nullptr && pDefault->nValue == nValue;
 }
 
 // Matched by value: the ini may hold something the list does not offer, and entry zero stands in.
@@ -1815,7 +1819,7 @@ static uint32_t BuildSteps(size_t nLine, const MenuRow& row, int nCurrent)
             swprintf(StepText[nLine][nCount], nStepTextLength, row.pFormat, nValue);
         }
 
-        if (row.nPref == PREF_SATURATION && nValue == DefaultForRow(row))
+        if (IsDefaultStep(row, nValue))
         {
             wchar_t szValue[nStepTextLength]{};
             wcsncpy_s(szValue, StepText[nLine][nCount], _TRUNCATE);
@@ -1826,9 +1830,9 @@ static uint32_t BuildSteps(size_t nLine, const MenuRow& row, int nCurrent)
         nCount++;
     };
 
-    // The current value and the file's belong on the ladder without being on it: placed in order
-    // among the steps, deduplicated.
-    int    Loose[2]{};
+    // The current value, the file's and the default belong on the ladder without being on it: placed
+    // in order among the steps, deduplicated.
+    int    Loose[3]{};
     size_t nLoose = 0;
 
     auto Offer = [&](int nValue)
@@ -1844,13 +1848,10 @@ static uint32_t BuildSteps(size_t nLine, const MenuRow& row, int nCurrent)
     Offer(nCurrent);
     if (row.nPref != Pref::COUNT && IsSessionOnly(row.nPref))
         Offer(FileToRow(row));
+    if (const auto* pDefault = FindDefault(row.nPref))
+        Offer(pDefault->nValue);
 
-    if (nLoose == 2 && Loose[0] > Loose[1])
-    {
-        auto nSwap = Loose[0];
-        Loose[0] = Loose[1];
-        Loose[1] = nSwap;
-    }
+    std::sort(Loose, Loose + nLoose);
 
     size_t nPlaced = 0;
 
@@ -2963,8 +2964,12 @@ static void WriteSetting(CIniReader& iniReader, const MenuRow& row, int nValue)
         }
         else
         {
+            // Written from the double, or 91.31 lands in the ini as 91.309998.
+            char szValue[32]{};
+            snprintf(szValue, sizeof(szValue), "%g", static_cast<double>(nValue) / row.fScale);
+
             JackalFixSettings.SetFloat(row.nPref, fValue);
-            iniReader.WriteFloat(row.pIniSection, row.pIniKey, fValue);
+            iniReader.WriteString(row.pIniSection, row.pIniKey, szValue);
         }
     }
     else
@@ -3641,7 +3646,7 @@ static std::wstring RangeText(const MenuRow& row, int nValue)
         swprintf(szText, nStepTextLength, row.pFormat, nValue);
 
     std::wstring text = szText;
-    if (row.nPref == PREF_SATURATION && nValue == DefaultForRow(row))
+    if (IsDefaultStep(row, nValue))
         text += L" (Default)";
     return text;
 }
@@ -3681,23 +3686,33 @@ static int StepEnumeration(const MenuRow& row, int nValue, int nDirection)
 }
 
 // The neighbouring step; a value between two steps, such as a hand set FOV, moves to the nearer
-// one in that direction. Wraps at the ends.
+// one in that direction. The default is a stop of its own, as on the page. Wraps at the ends.
 static int StepRange(const MenuRow& row, int nValue, int nDirection)
 {
+    const auto* pDefault = FindDefault(row.nPref);
+
     if (nDirection > 0)
     {
         if (nValue >= row.nMaximum)
             return row.nMinimum;
 
-        const auto nNext = row.nMinimum + ((nValue - row.nMinimum) / row.nStep + 1) * row.nStep;
-        return std::clamp(nNext, row.nMinimum, row.nMaximum);
+        auto nNext = row.nMinimum + ((nValue - row.nMinimum) / row.nStep + 1) * row.nStep;
+        nNext = std::clamp(nNext, row.nMinimum, row.nMaximum);
+
+        if (pDefault != nullptr && pDefault->nValue > nValue && pDefault->nValue < nNext)
+            return pDefault->nValue;
+        return nNext;
     }
 
     if (nValue <= row.nMinimum)
         return row.nMaximum;
 
-    const auto nPrevious = row.nMinimum + ((nValue - row.nMinimum - 1) / row.nStep) * row.nStep;
-    return (std::max)(nPrevious, row.nMinimum);
+    auto nPrevious = row.nMinimum + ((nValue - row.nMinimum - 1) / row.nStep) * row.nStep;
+    nPrevious = (std::max)(nPrevious, row.nMinimum);
+
+    if (pDefault != nullptr && pDefault->nValue < nValue && pDefault->nValue > nPrevious)
+        return pDefault->nValue;
+    return nPrevious;
 }
 
 static int StepValue(const MenuRow& row, int nValue, int nDirection)
