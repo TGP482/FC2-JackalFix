@@ -16,7 +16,7 @@ import volumetricdevice;
 import volumetricshaders;
 
 // Volumetric clouds ported from the Far Cry Instincts recomp, in place of the game's flat cloud
-// layer (FUN_103DC3C0, returned from at once while the option is on). Coverage comes from the two
+// layer (FUN_103DC3C0, skipped with a world loaded while the option is on). Coverage comes from the two
 // layers the weather turns on and their formation, light from the sun or moon, ambient from the
 // cloud layer's own colour, so they follow the day and night cycle and the weather. Marched at
 // quarter resolution into a history, then laid over the sky before the fog.
@@ -29,6 +29,10 @@ static constexpr uintptr_t nLayer2Enabled = 0x1FC;
 static constexpr uintptr_t nCloudAmbientColor = 0x230;
 static constexpr size_t nEnvironmentSize = 0x240;
 
+// FUN_103DC3C0, past its prologue.
+static constexpr ptrdiff_t nLayersOffJump = 0x25;  // jz rel32 to the epilogue when both layers are off
+static constexpr ptrdiff_t nLayerDraw = 0x2B;
+
 static constexpr uint32_t nNoiseSide = 128;
 static constexpr double fPeriod = 24576.0;  // cloud space wraps here, every noise tile divides it
 static constexpr double fWind = 6.0;        // metres a second along cloud x
@@ -39,6 +43,7 @@ static constexpr float fHistoryMove = 100.0f;
 // The ray's pixel in each 4x4 block, a different one each frame.
 static constexpr uint8_t Bayer[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
 
+static uintptr_t nCloudLayerEnd = 0;
 static std::atomic<bool> bVolumetricClouds{ false };
 
 static std::vector<uint32_t> vNoise;
@@ -324,13 +329,22 @@ public:
     {
         JackalFix::onDuniaInitEvent() += []()
         {
-            // FUN_103DC3C0, the cloud layer's parameter fill and draw: __thiscall, twelve stack arguments.
-            auto* pCloudLayer = dunia_find("55 8B EC 83 E4 F0 83 EC 64 53 56 8B 75 1C 80 BE DC 01 00 00 00");
+            // FUN_103DC3C0, the cloud layer's parameter fill and draw.
+            auto* pCloudLayer = static_cast<uint8_t*>(dunia_find(
+                "55 8B EC 83 E4 F0 83 EC 64 53 56 8B 75 1C 80 BE DC 01 00 00 00 8B D9 57 89 5C 24 0C 75 0D "
+                "80 BE FC 01 00 00 00 0F 84"));
             if (!pCloudLayer)
                 return;
 
-            static raw_mem SkipCloudLayer(pCloudLayer, { 0xC2, 0x30, 0x00 });
-            BindPatch(SkipCloudLayer, PREF_VOLUMETRICCLOUDS);
+            auto* pJump = pCloudLayer + nLayersOffJump;
+            nCloudLayerEnd = reinterpret_cast<uintptr_t>(pJump + 6 + *reinterpret_cast<int32_t*>(pJump + 2));
+
+            static auto CloudLayerHook = safetyhook::create_mid(pCloudLayer + nLayerDraw, [](SafetyHookContext& regs)
+            {
+                if (VolumetricCloudsEnabled() && dunia_world_loaded())
+                    regs.eip = nCloudLayerEnd;
+            });
+
             BindBool(bVolumetricClouds, PREF_VOLUMETRICCLOUDS);
         };
     }

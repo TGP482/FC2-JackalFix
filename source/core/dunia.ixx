@@ -67,6 +67,15 @@ export void* dunia_input_pass()
     return pInputPass;
 }
 
+// The CTerrain instance, made on world load (FUN_1032F990) and freed on unload, so null in the frontend.
+export bool dunia_world_loaded()
+{
+    static auto* pCreate = static_cast<uint8_t*>(dunia_find(
+        "8B 0D ? ? ? ? 85 C9 74 12 8B 01 8B 10 6A 01 FF D2 C7 05 ? ? ? ? 00 00 00 00 6A 00 6A 6C E8"));
+    static auto* pTerrain = pCreate ? *reinterpret_cast<void***>(pCreate + 2) : nullptr;
+    return pTerrain && *pTerrain;
+}
+
 // Build fixups register at this priority, so constants are corrected before default handlers read them.
 export constexpr auto nBuildFixupPriority = 10;
 

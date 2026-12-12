@@ -9,6 +9,7 @@ export module volumetrics;
 
 import common;
 import dunia;
+import logging;
 import settings;
 import volumetricclouds;
 import volumetricdevice;
@@ -21,7 +22,8 @@ import volumetricshaders;
 // the main viewport parameter provider, whose DepthVPSampler is the view depth the soft particles
 // read. Camera, fog and depth unpacking come from the provider, the sun and moon from the time of day
 // state the sky render fetches (FUN_1033E9E0), so the fog follows the day and night cycle and the
-// weather. No sun shadow map is read, so there are no light shafts.
+// weather. No sun shadow map is read, so there are no light shafts. Only drawn with a world loaded, so
+// the main menu background stays stock.
 
 // Scene pass, as FUN_103671D0 sets it up and FUN_1039D900 runs it.
 static constexpr uintptr_t nPassTarget = 0x24;
@@ -205,6 +207,17 @@ static void RenderVolumetrics(uintptr_t nPass)
     const bool bFog = bVolumetricFog.load(std::memory_order_relaxed);
     const bool bClouds = VolumetricCloudsEnabled();
     if (!bFog && !bClouds)
+        return;
+
+    static bool bLastWorld = false;
+    const bool bWorld = dunia_world_loaded();
+    if (bWorld != bLastWorld)
+    {
+        LogInfo("Volumetrics: world {}", bWorld ? "loaded" : "unloaded");
+        bLastWorld = bWorld;
+    }
+
+    if (!bWorld)
         return;
 
     auto* pDevice = ActiveDevice();
