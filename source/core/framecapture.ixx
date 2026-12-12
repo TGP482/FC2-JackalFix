@@ -704,6 +704,72 @@ static void StepTarget(ID3D10Device* pDevice, ID3D10Resource* pTarget)
         pLastTarget->AddRef();
 }
 
+// First vec4 of the pixel shader's slot 0 buffer; for the alpha tested materials that is AlphaValues.
+static void LogPixelConstants(ID3D10Device* pDevice)
+{
+    ID3D10Buffer* pBuffer = nullptr;
+    pDevice->PSGetConstantBuffers(0, 1, &pBuffer);
+    if (!pBuffer)
+        return;
+
+    D3D10_BUFFER_DESC desc{};
+    desc.ByteWidth = 16;
+    desc.Usage = D3D10_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+
+    ID3D10Buffer* pStaging = nullptr;
+    if (SUCCEEDED(pDevice->CreateBuffer(&desc, nullptr, &pStaging)))
+    {
+        D3D10_BOX box{ 0, 0, 0, 16, 1, 1 };
+        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pBuffer, 0, &box);
+        float* pValues = nullptr;
+        if (SUCCEEDED(pStaging->Map(D3D10_MAP_READ, 0, reinterpret_cast<void**>(&pValues))))
+        {
+            fprintf(pLog, " cb0 %.3f %.3f %.3f %.3f", pValues[0], pValues[1], pValues[2], pValues[3]);
+            pStaging->Unmap();
+        }
+    }
+
+    SafeRelease(pStaging);
+    SafeRelease(pBuffer);
+}
+
+static void LogOutputStates(ID3D10Device* pDevice, ID3D10Resource* pTarget)
+{
+    ID3D10BlendState* pBlend = nullptr;
+    FLOAT factor[4]{};
+    UINT nMask = 0;
+    pDevice->OMGetBlendState(&pBlend, factor, &nMask);
+    if (pBlend)
+    {
+        D3D10_BLEND_DESC desc{};
+        pBlend->GetDesc(&desc);
+        fprintf(pLog, " a2c %d blend %d", desc.AlphaToCoverageEnable, desc.BlendEnable[0]);
+    }
+
+    ID3D10DepthStencilState* pDepth = nullptr;
+    UINT nRef = 0;
+    pDevice->OMGetDepthStencilState(&pDepth, &nRef);
+    if (pDepth)
+    {
+        D3D10_DEPTH_STENCIL_DESC desc{};
+        pDepth->GetDesc(&desc);
+        fprintf(pLog, " zfunc %d zwrite %d", desc.DepthFunc, desc.DepthWriteMask);
+    }
+
+    ID3D10Texture2D* pTexture = nullptr;
+    if (pTarget && SUCCEEDED(pTarget->QueryInterface(__uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&pTexture))))
+    {
+        D3D10_TEXTURE2D_DESC desc{};
+        pTexture->GetDesc(&desc);
+        fprintf(pLog, " samples %u", desc.SampleDesc.Count);
+    }
+
+    SafeRelease(pTexture);
+    SafeRelease(pDepth);
+    SafeRelease(pBlend);
+}
+
 static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, uint32_t nInstances)
 {
     ID3D10RenderTargetView* pTargetView = nullptr;
@@ -739,6 +805,8 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
         SafeRelease(pResource);
         SafeRelease(pViews[i]);
     }
+    LogOutputStates(pDevice, pTarget);
+    LogPixelConstants(pDevice);
     fputc('\n', pLog);
 
     SafeRelease(pTarget);
