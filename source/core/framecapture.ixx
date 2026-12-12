@@ -200,7 +200,7 @@ static void ToBgra(Layout eLayout, const uint8_t* p, uint8_t* pOut)
 // 32 bit top down BMP, point sampled when a side is over the cap.
 static void WriteBmp(const char* szName, Layout eLayout, const uint8_t* pBits, uint32_t nPitch, uint32_t w, uint32_t h)
 {
-    const uint32_t nStep = (std::max(w, h) + nMaxSavedSide - 1) / nMaxSavedSide;
+    const uint32_t nStep = ((std::max)(w, h) + nMaxSavedSide - 1) / nMaxSavedSide;
     const uint32_t nOutW = w / nStep;
     const uint32_t nOutH = h / nStep;
     const uint32_t nBpp = BytesPerPixel(eLayout);

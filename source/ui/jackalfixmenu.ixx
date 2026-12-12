@@ -1,6 +1,7 @@
 module;
 
 #include <common.hxx>
+#include <cstdint>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -68,6 +69,8 @@ static constexpr int       nNavCodeDown      = 1;
 // page+1D8h..1F8h, still -1 here, and operator[] then dereferences a null inserted against key -1.
 static constexpr size_t nClassRecordSlot  = 1;
 static constexpr size_t nOpenSlot         = 2;
+static constexpr size_t nCloseSlot        = 3; // pops the page's screen layer
+static constexpr size_t nGoBackSlot       = 10; // +28h
 static constexpr size_t nClearRowsSlot    = 16;
 static constexpr size_t nValueChangedSlot = 19; // +4Ch
 static constexpr size_t nApplySlot        = 20; // +50h
@@ -261,6 +264,7 @@ enum RowKind
     ROW_BOOL,    // two-value arrows reading On / Off
     ROW_ENUM,    // a named list of choices
     ROW_RANGE,   // a numeric range, drawn as a generated list of steps
+    ROW_CATEGORY, // a section's name; opens its rows
 };
 
 enum ValueKind
@@ -301,6 +305,12 @@ struct MenuRow
 static constexpr MenuRow Heading(const wchar_t* pLabel)
 {
     return { ROW_HEADING, pLabel, Pref::COUNT, nullptr, nullptr, VALUE_INT,
+             0, 0, 1, 1.0f, nullptr, nullptr, nullptr, 0, Pref::COUNT, nullptr, nullptr };
+}
+
+static constexpr MenuRow Category(const wchar_t* pLabel)
+{
+    return { ROW_CATEGORY, pLabel, Pref::COUNT, nullptr, nullptr, VALUE_INT,
              0, 0, 1, 1.0f, nullptr, nullptr, nullptr, 0, Pref::COUNT, nullptr, nullptr };
 }
 
@@ -616,26 +626,35 @@ static void SettleRenderResolutionChoices()
     }
 }
 
+// Each opens from the page's list of categories as a page of its own, as in the recomps. The heading
+// row is that page's title.
 struct MenuSection
 {
+    const wchar_t* pName;
     const MenuRow* pRows;
     size_t         nRows;
 };
 
-#define JACKALFIX_SECTION(a) { a, std::size(a) }
+#define JACKALFIX_SECTION(name, a) { name, a, std::size(a) }
 
 static const MenuSection MenuSections[]
 {
-    JACKALFIX_SECTION(DisplayRows),
-    JACKALFIX_SECTION(GraphicsRows),
-    JACKALFIX_SECTION(BeyondUltraRows),
-    JACKALFIX_SECTION(GameplayRows),
-    JACKALFIX_SECTION(FieldOfViewRows),
-    JACKALFIX_SECTION(ControllerRows),
-    JACKALFIX_SECTION(ContentRows),
-    JACKALFIX_SECTION(GeneralRows),
-    JACKALFIX_SECTION(DebugRows),
+    JACKALFIX_SECTION(L"Display",         DisplayRows),
+    JACKALFIX_SECTION(L"Graphics",        GraphicsRows),
+    JACKALFIX_SECTION(L"Beyond Ultra",    BeyondUltraRows),
+    JACKALFIX_SECTION(L"Gameplay",        GameplayRows),
+    JACKALFIX_SECTION(L"Field of View",   FieldOfViewRows),
+    JACKALFIX_SECTION(L"Controller",      ControllerRows),
+    JACKALFIX_SECTION(L"Content Unlocks", ContentRows),
+    JACKALFIX_SECTION(L"General",         GeneralRows),
+    JACKALFIX_SECTION(L"Debug",           DebugRows),
 };
+
+static MenuRow CategoryRows[std::size(MenuSections)]{};
+
+// What the page shows: the categories, or one section by index.
+static constexpr size_t nCategoriesView = SIZE_MAX;
+static size_t nView = nCategoriesView;
 
 // What DEFAULT restores: the shipped ini values, in the row's own units (saturation 0.5 is 50).
 
@@ -711,7 +730,7 @@ static const PrefDefault PrefDefaults[]
     { PREF_DEBUGDIAMONDS,           0   },
 };
 
-// The slot plan: every row in ini order. The screen is a window of usable lines over it, scrolled
+// The slot plan: the rows of the view, in ini order. The screen is a window of usable lines over it, scrolled
 // one slot at a time.
 static constexpr size_t nMaxSlots = 256;
 static constexpr size_t nNoSlot   = SIZE_MAX;
@@ -722,7 +741,6 @@ static size_t   nTopSlot = 0; // slot on the first usable line
 
 // Per slot, the value chosen but not yet applied: a scroll destroys the controls that hold it.
 static int  PendingValues[nMaxSlots]{};
-static bool bPendingValid = false;
 
 // Slots the window holds: one per usable line.
 static size_t WindowSlots()
@@ -764,12 +782,25 @@ static int LineOfSlot(size_t nSlot)
 
 static void PlanSlots()
 {
-    if (nSlots != 0 || WindowSlots() == 0)
+    nSlots = 0;
+    if (WindowSlots() == 0)
         return;
 
-    for (const auto& section : MenuSections)
+    if (nView == nCategoriesView)
     {
-        for (size_t i = 0; i < section.nRows && nSlots < nMaxSlots; i++)
+        for (size_t i = 0; i < std::size(MenuSections); i++)
+        {
+            CategoryRows[i] = Category(MenuSections[i].pName);
+            Slots[nSlots++] = &CategoryRows[i];
+        }
+        return;
+    }
+
+    // The heading is the title now.
+    const auto& section = MenuSections[nView];
+    for (size_t i = 0; i < section.nRows && nSlots < nMaxSlots; i++)
+    {
+        if (section.pRows[i].nKind != ROW_HEADING)
             Slots[nSlots++] = &section.pRows[i];
     }
 }
@@ -2112,6 +2143,12 @@ static uintptr_t JackalFixVTable[nVTableSlots + 1]{};
 
 static void* pJackalFixPage = nullptr;
 
+// A category row opens through a delegate of our own, kept for the page's life: clear-rows deletes
+// each row's delegate, and the switch runs from inside one. The back delegate is queued the same way.
+static void* CategoryDelegates[std::size(MenuSections)]{};
+static void* pBackDelegate = nullptr;
+static void* pDelegateOwner = nullptr;
+
 // The list widget's table, taken over per instance so only this page's list scrolls.
 static uintptr_t JackalFixListVTable[nListBoxVTableSlots + 1]{};
 static ListBoxNav_t StockListBoxNav = nullptr;
@@ -2155,7 +2192,6 @@ static void ResetPendingValues()
         const auto* pRow = Slots[i];
         PendingValues[i] = pRow != nullptr ? SettingToRow(*pRow) : 0;
     }
-    bPendingValid = true;
 }
 
 static void BuildRows(void* pPage)
@@ -2179,7 +2215,7 @@ static void BuildRows(void* pPage)
         const auto* pRow = nSlot != nNoSlot ? Slots[nSlot] : nullptr;
 
         // Arrows only where a value is bound; otherwise parked until a value row lands here again.
-        auto bHasValue = pRow != nullptr && pRow->nKind != ROW_HEADING;
+        auto bHasValue = pRow != nullptr && pRow->nKind != ROW_HEADING && pRow->nKind != ROW_CATEGORY;
         MoveRowWidget(LineWidgets[nLine], bHasValue ? LineY[nLine] : nParkedY);
 
         // A blank keeps labels level with their widgets. Disabled, so navigation steps over it.
@@ -2194,6 +2230,14 @@ static void BuildRows(void* pPage)
         if (pRow->nKind == ROW_HEADING)
         {
             AddEntry(pPage, nullptr, pRow->pLabel, 1, nullptr);
+            continue;
+        }
+
+        // The categories view plans one slot per section, in order.
+        if (pRow->nKind == ROW_CATEGORY)
+        {
+            auto pDelegate = CategoryDelegates[nSlot];
+            AddEntry(pPage, nullptr, pRow->pLabel, pDelegate != nullptr, pDelegate);
             continue;
         }
 
@@ -2352,6 +2396,10 @@ static void ShowWindow(void* pPage, size_t nTop, bool bKeepOnScreenValues = true
             SetActionPrompt(pPage, nPromptApply, true);
             SetActionPrompt(pPage, nPromptDefault, true);
         }
+
+        // Nothing to default on the list of categories.
+        if (nView == nCategoriesView)
+            SetActionPrompt(pPage, nPromptDefault, false);
     }
 
     bResume = bResume && nWasOn >= 0 && nWasOn < static_cast<int>(nRowLines);
@@ -2542,8 +2590,34 @@ static void __fastcall JackalFixTextDrawPlain(void* pText, void* pEdx, void* pAr
         DrawWatermark(pText, [&](void* pString) { TextDrawPlainHook.fastcall(pText, pEdx, pString); });
 }
 
+// The cell's highlight comes as two strips a page apart, the right one meant for a value. Lines with
+// no value leave it out, as the stock pages without values do.
+static constexpr int nRightPageGap = 200; // MAGMA units
+static int16_t nLeftStripX = INT16_MAX;
+
+static bool IsUnusedRightStrip(void* pImage)
+{
+    if (!bDrawingLabel || nDrawingLine < 0)
+        return false;
+
+    auto pState = SafeRead<uint8_t*>(pImage, nWidgetState);
+    if (!IsReadable(pState, nStateRectLeft + sizeof(int16_t)))
+        return false;
+
+    const auto nX = *reinterpret_cast<int16_t*>(pState + nStateRectLeft);
+    nLeftStripX = (std::min)(nLeftStripX, nX);
+    if (nX < nLeftStripX + nRightPageGap)
+        return false;
+
+    const auto* pRow = RowOfLine(static_cast<size_t>(nDrawingLine));
+    return pRow == nullptr || pRow->nKind == ROW_HEADING || pRow->nKind == ROW_CATEGORY;
+}
+
 static void __fastcall JackalFixImageDraw(void* pImage, void* pEdx)
 {
+    if (IsUnusedRightStrip(pImage))
+        return;
+
     const auto faded = FadeForDraw(pImage, ImageVtableRva(), nImageStateColour, nImageStateColourCount);
     ImageDrawHook.fastcall(pImage, pEdx);
     RestoreAfterDraw(faded);
@@ -3076,7 +3150,6 @@ static void __fastcall JackalFixDefaultPage(void* pPage, void*)
         PendingValues[i] = DefaultForRow(*pRow);
     }
 
-    bPendingValid = true;
     CommitPendingValues();
 
     // Without the capture, or the rows would be read back over the values just decided.
@@ -3108,6 +3181,71 @@ static void RegisterActionHandlers(void* pPage)
     }
 }
 
+// MenuDelegate's table: slot 2 queues the delegate for the next menu update, slot 8 is the page push
+// that update runs.
+static constexpr size_t nDelegateDestroySlot  = 0;
+static constexpr size_t nDelegateQueueSlot    = 2;
+static constexpr size_t nDelegateOpenSlot     = 8; // +20h
+static constexpr size_t nDelegateVTableSlots  = 9;
+
+using DelegateQueue_t = void (__fastcall*)(void* pDelegate, void* pEdx, int nUnused);
+using DelegateOpen_t  = void (__fastcall*)(void* pDelegate, void* pEdx);
+
+static uintptr_t JackalFixDelegateVTable[nDelegateVTableSlots + 1]{};
+
+// Pushes the page its class id names, then plays the default_ui_transition sound. Ours name this
+// page, which is already up, so only the sound is left.
+static DelegateOpen_t StockDelegateOpen = nullptr;
+
+// Set while a view switch reopens the page, so the open keeps the view instead of resetting it.
+static bool bSwitchingView = false;
+static size_t nReturnSection = 0;
+
+static void __fastcall OpenView(void* pDelegate, void* pEdx);
+static void SetPageTitle(uint8_t* pPage, const wchar_t* pTitle);
+
+// Our delegates outlive their rows, so the destructor clear-rows calls does nothing.
+static void* __fastcall KeepDelegate(void* pDelegate, void*, uint32_t)
+{
+    return pDelegate;
+}
+
+static void* NewDelegate(void* pPage)
+{
+    auto pStorage = GameAlloc(nDelegateSize, 0);
+    if (pStorage == nullptr)
+        return nullptr;
+
+    auto pDelegate = MakeDelegate(pStorage, nullptr, pPage, pJackalFixClassId, 0, 0);
+
+    if (JackalFixDelegateVTable[1] == 0)
+    {
+        auto pSource = *reinterpret_cast<uintptr_t**>(pDelegate) - 1;
+        for (size_t i = 0; i <= nDelegateVTableSlots; i++)
+            JackalFixDelegateVTable[i] = pSource[i];
+
+        StockDelegateOpen = reinterpret_cast<DelegateOpen_t>(JackalFixDelegateVTable[1 + nDelegateOpenSlot]);
+        JackalFixDelegateVTable[1 + nDelegateDestroySlot] = reinterpret_cast<uintptr_t>(KeepDelegate);
+        JackalFixDelegateVTable[1 + nDelegateOpenSlot] = reinterpret_cast<uintptr_t>(OpenView);
+    }
+
+    *reinterpret_cast<uintptr_t**>(pDelegate) = &JackalFixDelegateVTable[1];
+    return pDelegate;
+}
+
+// A delegate writes to its owner page, so a page made anew gets its own. The old ones are left alone.
+static void EnsureDelegates(void* pPage)
+{
+    if (pDelegateOwner == pPage || MakeDelegate == nullptr || GameAlloc == nullptr)
+        return;
+
+    for (auto& pDelegate : CategoryDelegates)
+        pDelegate = NewDelegate(pPage);
+
+    pBackDelegate = NewDelegate(pPage);
+    pDelegateOwner = pPage;
+}
+
 // Stands in for CFCXOptionGamePage::Open: build the rows, clear a field, tail call the base.
 static void __fastcall JackalFixOpenPage(void* pPage, void* pEdx)
 {
@@ -3124,22 +3262,37 @@ static void __fastcall JackalFixOpenPage(void* pPage, void* pEdx)
     // Every open: the window it measures is one of the things this page changes.
     SettleRenderResolutionChoices();
 
-    PlanSlots();
+    // Opened from the options menu, the page starts on its categories.
+    if (!bSwitchingView)
+    {
+        nView = nCategoriesView;
+        nReturnSection = 0;
+    }
 
-    if (!bPendingValid)
-        ResetPendingValues();
+    EnsureDelegates(pPage);
+    SetPageTitle(pBytes, nView == nCategoriesView ? szJackalFixPageTitle : MenuSections[nView].pRows[0].pLabel);
+
+    // Pending values are per slot, so a new plan starts from the settings.
+    PlanSlots();
+    ResetPendingValues();
 
     // Before any row exists, exactly as the stock builder does it.
     RegisterActionHandlers(pPage);
     TakeOverList(pPage);
 
-    nTopSlot = 0;
+    // Back from a section, the window holds the category it came from.
+    const auto nFirstSlot = nView == nCategoriesView ? nReturnSection : 0;
+    const auto nWindow = WindowSlots();
+    nTopSlot = nWindow != 0 && nFirstSlot >= nWindow ? nFirstSlot - nWindow + 1 : 0;
 
     reinterpret_cast<PageMethod_t>(ppVTable[nClearRowsSlot])(pPage, pEdx);
     BuildRows(pPage);
 
     *reinterpret_cast<uint32_t*>(pBytes + nPageResetField) = 0;
     BasePageOpen(pPage, pEdx);
+
+    if (nView == nCategoriesView)
+        SetActionPrompt(pPage, nPromptDefault, false);
 
     // Before the base open the engine hands out a preset template reading ultrahigh for all three,
     // so ask again on the way out and rebuild if the answer moved. Once per session.
@@ -3149,8 +3302,52 @@ static void __fastcall JackalFixOpenPage(void* pPage, void* pEdx)
     }
 
     // After the base open: it puts the selection on the first row, undoing anything settled before.
-    SettleSelection(SafeRead<void*>(pPage, nPageList), 0, 1);
+    auto nFirstLine = LineOfSlot(nFirstSlot);
+    SettleSelection(SafeRead<void*>(pPage, nPageList), nFirstLine >= 0 ? nFirstLine : 0, 1);
     bRowsStale = false;
+}
+
+// A queued delegate's turn: a category row opens its section, the back delegate the categories.
+// Run from the menu update, so the page reopens as it would coming in from the options menu.
+static void __fastcall OpenView(void* pDelegate, void*)
+{
+    if (pJackalFixPage == nullptr || pDelegateOwner != pJackalFixPage)
+        return;
+
+    auto nNext = nCategoriesView;
+    for (size_t i = 0; i < std::size(CategoryDelegates); i++)
+    {
+        if (CategoryDelegates[i] == pDelegate)
+            nNext = i;
+    }
+
+    if (nView != nCategoriesView)
+        nReturnSection = nView;
+
+    // Closed and opened as the manager swaps pages: the page turn plays as the layer is pushed again.
+    auto ppVTable = *reinterpret_cast<uintptr_t**>(pJackalFixPage);
+    reinterpret_cast<PageMethod_t>(ppVTable[nCloseSlot])(pJackalFixPage, nullptr);
+
+    nView = nNext;
+    bSwitchingView = true;
+    JackalFixOpenPage(pJackalFixPage, nullptr);
+    bSwitchingView = false;
+
+    StockDelegateOpen(pDelegate, nullptr);
+}
+
+// Slot 10 queues the return to the parent page. Out of a section it goes to the categories instead.
+static PageMethod_t StockGoBack = nullptr;
+
+static void __fastcall JackalFixGoBack(void* pPage, void* pEdx)
+{
+    if (nView != nCategoriesView && pBackDelegate != nullptr && pDelegateOwner == pPage)
+    {
+        reinterpret_cast<DelegateQueue_t>(JackalFixDelegateVTable[1 + nDelegateQueueSlot])(pBackDelegate, nullptr, 0);
+        return;
+    }
+
+    StockGoBack(pPage, pEdx);
 }
 
 // Replaces the page heading; the stock title is inline or on the heap depending on its length.
@@ -3350,6 +3547,9 @@ static bool CreateJackalFixPage(uint8_t* pManager, void* pParent)
         JackalFixVTable[1 + nValueChangedSlot] = reinterpret_cast<uintptr_t>(JackalFixValueChanged);
         JackalFixVTable[1 + nApplySlot]        = reinterpret_cast<uintptr_t>(JackalFixApplyPage);
         JackalFixVTable[1 + nRevertSlot]       = reinterpret_cast<uintptr_t>(JackalFixDefaultPage);
+
+        StockGoBack = reinterpret_cast<PageMethod_t>(JackalFixVTable[1 + nGoBackSlot]);
+        JackalFixVTable[1 + nGoBackSlot] = reinterpret_cast<uintptr_t>(JackalFixGoBack);
     }
 
     *reinterpret_cast<uintptr_t**>(pPage) = &JackalFixVTable[1];
