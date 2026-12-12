@@ -380,6 +380,9 @@ static const wchar_t* const BeyondUltraLabels[]{ L"Default", L"2x", L"4x", L"Max
 static const int     BeyondUltraGeometryValues[]{ 0, 1, 2, 3, 4 };
 static const wchar_t* const BeyondUltraGeometryLabels[]{ L"Default", L"2x", L"4x", L"6x", L"Max draw distance" };
 
+static const int     ShadowResolutionValues[]{ 2048, 3072, 4096 };
+static const wchar_t* const ShadowResolutionLabels[]{ L"2048x2048 (Ultra High)", L"3072x3072", L"4096x4096" };
+
 static const int     BeyondUltraShadowValues[]{ 0, 1 };
 static const wchar_t* const BeyondUltraShadowLabels[]{ L"Default", L"Max draw distance" };
 
@@ -435,6 +438,8 @@ static const MenuRow BeyondUltraRows[]
     Heading(L"BEYOND ULTRA"),
     Enumeration(L"Geometry", PREF_BEYONDULTRAGEOMETRY, "BeyondUltra", "BeyondUltraGeometry", BeyondUltraGeometryValues, BeyondUltraGeometryLabels),
     Enumeration(L"Shadows",  PREF_BEYONDULTRASHADOWS,  "BeyondUltra", "BeyondUltraShadows",  BeyondUltraShadowValues, BeyondUltraShadowLabels),
+    Enumeration(L"Shadow Resolution", PREF_SHADOWRESOLUTION, "BeyondUltra", "ShadowResolution",
+                ShadowResolutionValues, ShadowResolutionLabels),
     Enumeration(L"Terrain",  PREF_BEYONDULTRATERRAIN,  "BeyondUltra", "BeyondUltraTerrain",  BeyondUltraValues, BeyondUltraLabels),
 };
 
@@ -653,6 +658,7 @@ static const PrefDefault PrefDefaults[]
 
     { PREF_BEYONDULTRAGEOMETRY,     0   },
     { PREF_BEYONDULTRASHADOWS,      0   },
+    { PREF_SHADOWRESOLUTION,        2048 },
     { PREF_BEYONDULTRATERRAIN,      0   },
 
     { PREF_MOUSESPEEDCAP,           0   },
@@ -1700,6 +1706,7 @@ static bool IsRowAvailable(const MenuRow& row)
     {
     case PREF_BEYONDULTRAGEOMETRY: return JackalFixGeometryIsUltra();
     case PREF_BEYONDULTRASHADOWS:  return JackalFixShadowsAreUltra();
+    case PREF_SHADOWRESOLUTION:    return JackalFixShadowsAreUltra();
     case PREF_BEYONDULTRATERRAIN:  return JackalFixTerrainIsUltra();
 
     // [Debug] ships empty, so these are greyed until a key is written by hand; a network session

@@ -166,8 +166,8 @@ private:
         mPrefs[PREF_BEYONDULTRAGEOMETRY] = ReadInt(iniReader, "BeyondUltra", "BeyondUltraGeometry", 4, 0, 4);
         mPrefs[PREF_BEYONDULTRASHADOWS] = ReadInt(iniReader, "BeyondUltra", "BeyondUltraShadows", 1, 0, 1);
 
-        // Not clamped: the point is to go past the presets, and the device decides.
-        mPrefs[PREF_SHADOWRESOLUTION] = iniReader.ReadInteger("BeyondUltra", "ShadowResolution", 2048);
+        // Sun cascade size; 2048 is Ultra's own.
+        mPrefs[PREF_SHADOWRESOLUTION] = ReadInt(iniReader, "BeyondUltra", "ShadowResolution", 2048, 2048, 4096);
 
         mPrefs[PREF_BEYONDULTRATERRAIN] = ReadInt(iniReader, "BeyondUltra", "BeyondUltraTerrain", 3, 0, 3);
     }
