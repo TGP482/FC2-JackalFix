@@ -117,6 +117,9 @@ static void KeepBlockedButton(int32_t nButton, bool bPressed)
 static constexpr ptrdiff_t nDriverButtonsHeld = 0x24;
 static std::atomic<uint8_t*> pMouseDriver = nullptr;
 
+// Poll retries Acquire while set. Only the editor sets it, so in game the mouse waited for a click.
+static constexpr ptrdiff_t nDriverAutoAcquire = 0x30;
+
 // The physical release then matches the cleared byte, so no event follows either.
 export void ForgetHeldRightButton()
 {
@@ -278,6 +281,15 @@ public:
 
                     if (bGameInputBlocked)
                         KeepBlockedMotion(pAccumulator);
+                });
+            }
+
+            // CInputDriverMouse::Poll, the auto acquire test after GetDeviceData returns lost or not acquired.
+            if (auto* pMouseLost = dunia_find("3D 1E 00 07 80 74 07 3D 0C 00 07 80 75 32 80 7E 30 00 74 0B", 14))
+            {
+                static auto MouseLostHook = safetyhook::create_mid(pMouseLost, [](SafetyHookContext& regs)
+                {
+                    *reinterpret_cast<uint8_t*>(regs.esi + nDriverAutoAcquire) = 1;
                 });
             }
         };
