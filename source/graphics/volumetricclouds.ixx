@@ -18,8 +18,9 @@ import volumetricshaders;
 // Volumetric clouds ported from the Far Cry Instincts recomp, in place of the game's flat cloud
 // layer (FUN_103DC3C0, skipped with a world loaded while the option is on). Coverage comes from the two
 // layers the weather turns on and their formation, light from the sun or moon, ambient from the
-// cloud layer's own colour, so they follow the day and night cycle and the weather. Marched at
-// quarter resolution into a history, then laid over the sky before the fog.
+// cloud layer's own colour, so they follow the day and night cycle and the weather. They drift and
+// morph on the game's clock, so sleeping moves them on. Marched at quarter resolution into a
+// history, then laid over the sky before the fog.
 
 // Time of day state, as FUN_103DC3C0 feeds the CloudLayer shader.
 static constexpr uintptr_t nLayer1Formation = 0x1C8;  // x is the share of the sky the layer covers
@@ -28,6 +29,12 @@ static constexpr uintptr_t nLayer2Formation = 0x1E8;
 static constexpr uintptr_t nLayer2Enabled = 0x1FC;
 static constexpr uintptr_t nCloudAmbientColor = 0x230;
 static constexpr size_t nEnvironmentSize = 0x240;
+
+// Weather manager, as FUN_10121870 updates it: time of day in seconds, advanced by real seconds
+// times a rate that starts at 10 (0x10ED67E4).
+static constexpr uintptr_t nTimeOfDay = 0x260;
+static constexpr double fDayLength = 86400.0;
+static constexpr double fDefaultTimeRate = 10.0;
 
 // FUN_103DC3C0, past its prologue.
 static constexpr ptrdiff_t nLayersOffJump = 0x25;  // jz rel32 to the epilogue when both layers are off
@@ -46,6 +53,7 @@ static constexpr float fHistoryMove = 100.0f;
 static constexpr uint8_t Bayer[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
 
 static uintptr_t nCloudLayerEnd = 0;
+static uintptr_t nWeatherManagerSlot = 0;
 static std::atomic<bool> bVolumetricClouds{ false };
 
 static std::vector<uint32_t> vNoise;
@@ -59,6 +67,8 @@ struct CloudHistory
     uint32_t nFrame = 0;
     double shift[2]{};
     double growth[3]{};  // shapes, their finer octaves, billows
+    double weather = 0.0;
+    float fLastTimeOfDay = -1.0f;
     LARGE_INTEGER lastDraw{};
     float last[4][4]{};  // eye, right, up, forward
     float lastProj[2]{};
@@ -241,6 +251,25 @@ static float Distance(const float a[4], const float b[4])
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// Seconds of cloud motion since the last draw: game time at the default rate.
+static double CloudSeconds()
+{
+    const auto nManager = ReadPointer<uintptr_t>(nWeatherManagerSlot);
+    if (!Readable(nManager + nTimeOfDay, sizeof(float)))
+        return 0.0;
+
+    const float fTime = *reinterpret_cast<const float*>(nManager + nTimeOfDay);
+    const float fLast = History.fLastTimeOfDay;
+    History.fLastTimeOfDay = fTime;
+    if (fLast < 0.0f)
+        return 0.0;
+
+    double fElapsed = double(fTime) - double(fLast);
+    if (fElapsed < 0.0)
+        fElapsed += fDayLength;
+    return fElapsed / fDefaultTimeRate;
+}
+
 static void Wrap(double& fValue)
 {
     fValue -= fPeriod * std::floor(fValue / fPeriod);
@@ -255,6 +284,9 @@ static void UpdateDrift(double fSeconds)
     History.growth[1] -= 1.5 * fGrowth * fSeconds;
     History.growth[2] += (fGrowth + fChurn) * fSeconds;
 
+    History.weather += fSeconds / 1800.0;
+    History.weather -= std::floor(History.weather);
+
     Wrap(History.shift[0]);
     for (auto& fGrowthZ : History.growth)
         Wrap(fGrowthZ);
@@ -265,15 +297,13 @@ static void ApplyCloudConstants(VolConstants& constants, uintptr_t nEnvironment,
 {
     auto& c = constants.c;
     const uint32_t nRay = Bayer[History.nFrame & 15];
-    const float fClock = float(GetTickCount64() % 86400000ull) / 1000.0f;
 
     c[kRegSize][2] = float((scene.w + 3) / 4);
     c[kRegSize][3] = float((scene.h + 3) / 4);
 
     const float frame[4] = { float(History.nFrame & 255), float(nRay & 3), float(nRay >> 2),
                              bHistory ? fHistoryBlend : 0.0f };
-    const float shift[4] = { float(History.shift[0]), float(History.shift[1]), std::fmod(fClock / 1800.0f, 1.0f),
-                             0.0f };
+    const float shift[4] = { float(History.shift[0]), float(History.shift[1]), float(History.weather), 0.0f };
     const float growth[4] = { float(History.growth[0]), float(History.growth[1]), float(History.growth[2]), 0.0f };
     std::memcpy(c[kRegFrame], frame, sizeof(frame));
     std::memcpy(c[kRegCloudShift], shift, sizeof(shift));
@@ -321,10 +351,11 @@ export void RunVolumetricClouds(VolumetricDevice& device, VolConstants constants
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const double fSeconds = History.bValid ? SecondsSince(History.lastDraw, now) : 0.0;
-    const bool bHistory = History.bValid && fSeconds < fHistoryGap &&
+    const double fCloudSeconds = CloudSeconds();
+    const bool bHistory = History.bValid && fSeconds < fHistoryGap && fCloudSeconds < fHistoryGap &&
                           Distance(History.last[0], constants.c[kRegEye]) < fHistoryMove;
 
-    UpdateDrift((std::min)(fSeconds, fHistoryGap));
+    UpdateDrift(fCloudSeconds);
     ApplyCloudConstants(constants, nEnvironment, scene, bHistory);
 
     const auto eLast = History.bParity ? VolTexture::CloudsA : VolTexture::CloudsB;
@@ -352,6 +383,12 @@ public:
                 "80 BE FC 01 00 00 00 0F 84"));
             if (!pCloudLayer)
                 return;
+
+            // The weather manager FUN_1065AEA0 passes to FUN_10121870.
+            auto* pWeatherUpdate = static_cast<uint8_t*>(
+                dunia_find("8B 35 ? ? ? ? 51 8B CE E8 ? ? ? ? 8B 0D ? ? ? ? E8", 16));
+            if (pWeatherUpdate)
+                nWeatherManagerSlot = *reinterpret_cast<uintptr_t*>(pWeatherUpdate);
 
             auto* pJump = pCloudLayer + nLayersOffJump;
             nCloudLayerEnd = reinterpret_cast<uintptr_t>(pJump + 6 + *reinterpret_cast<int32_t*>(pJump + 2));
