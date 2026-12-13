@@ -343,4 +343,5 @@ data/update/platform/textures/*.wtd
 # The release layout mirrors the game folder, so data/bin must survive the [Bb]in/ rule above
 !data/bin/
 !data/bin/**
+data/bin/dinput8.dll
 /source/jackalfixmenu.ixx

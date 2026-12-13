@@ -55,19 +55,6 @@ jobs:
       run: |
         msbuild -m build/FC2JackalFix.slnx /property:Configuration=Release /property:Platform=Win32
 
-    - name: Download Ultimate ASI Loader x86
-      uses: robinraju/release-downloader@v1.13
-      with:
-        repository: "ThirteenAG/Ultimate-ASI-Loader"
-        tag: "Win32-latest"
-        fileName: "dinput8-Win32.zip"
-
-    - name: Unpack dependencies
-      run: |
-          7z x dinput8-Win32.zip -odata/bin/ -y
-          del dinput8-Win32.zip
-          del data\bin\dinput8-Win32.SHA512
-
     - name: Pack binaries
       run: |
         ./release.bat
