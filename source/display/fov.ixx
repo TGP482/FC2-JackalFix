@@ -453,8 +453,9 @@ using tPushFirstPersonLayer = void (__fastcall*)(uintptr_t);
 
 static tPushFirstPersonLayer PushFirstPersonLayer = nullptr;
 
-// The player's first person set, kept in one pass for a scripted scene, which hides exactly one
-// component and leaves the rest winning on near pass depth. The push entry is a census of the set.
+// The player's first person set, kept in the near pass for a scripted scene, which drops exactly one
+// component to the world pass. Stripping the rest instead put the weapon behind whatever stands at
+// the camera, a healed buddy or the grass. The push entry is a census of the set.
 static constexpr size_t nFirstPersonSetMax = 32;
 
 struct FirstPersonComponent
@@ -464,16 +465,17 @@ struct FirstPersonComponent
     // The vtable from census time, when the component was certainly live. Compared, never called.
     uintptr_t nVTable;
 
-    uint32_t nSuppressed;
+    // The near pass bits given back to the component the engine dropped.
+    uint32_t nJoined;
 
-    // Set when the engine hid or showed this component during the scene; handing our bits back then
-    // writes over a decision it made after the copy was taken.
+    // Set when the engine hid or showed this component during the scene; taking our bits back then
+    // writes over a decision it made after ours.
     bool bEngineTouched;
 };
 
 static FirstPersonComponent FirstPersonSet[nFirstPersonSetMax]{};
 static std::mutex FirstPersonSetMutex;
-static std::atomic<bool> bFirstPersonSetSuppressed = false;
+static std::atomic<bool> bFirstPersonSetJoined = false;
 
 // Our own pushes re-enter the census hook, which would take the mutex we are already holding.
 static thread_local bool bWritingLayer = false;
@@ -524,45 +526,47 @@ static void RememberFirstPersonComponent(SafetyHookContext& regs)
         {
             entry.nComponent = nComponent;
             entry.nVTable = nVTable;
-            entry.nSuppressed = 0;
+            entry.nJoined = 0;
             entry.bEngineTouched = false;
             return;
         }
     }
 }
 
-// Whether the engine has already taken one of the set into the world pass. With the set whole the
-// right number of writes is none.
-static bool FirstPersonSetIsSplit()
+// The near pass bits the rest of the set carries, once the engine has taken one of it into the world
+// pass. Zero while the set is whole: the right number of writes then is none.
+static uint32_t NearMaskIfSplit()
 {
+    uint32_t nNearMask = 0;
     auto bAnyHidden = false;
-    auto bAnyShown = false;
 
     for (const auto& entry : FirstPersonSet)
     {
         if (!IsLiveEntry(entry))
             continue;
 
-        if (*(uint32_t*)(entry.nComponent + nGraphicFirstPersonMask) == 0)
+        auto nMask = *(uint32_t*)(entry.nComponent + nGraphicFirstPersonMask);
+        if (nMask == 0)
             bAnyHidden = true;
         else
-            bAnyShown = true;
+            nNearMask |= nMask;
     }
 
-    return bAnyHidden && bAnyShown;
+    return bAnyHidden ? nNearMask : 0;
 }
 
-static void SuppressFirstPersonSet()
+static void JoinFirstPersonSet()
 {
-    if (bFirstPersonSetSuppressed.load(std::memory_order_relaxed))
+    if (bFirstPersonSetJoined.load(std::memory_order_relaxed))
         return;
 
     std::scoped_lock lock(FirstPersonSetMutex);
 
-    if (!FirstPersonSetIsSplit())
+    const auto nNearMask = NearMaskIfSplit();
+    if (nNearMask == 0)
         return;
 
-    bFirstPersonSetSuppressed.store(true, std::memory_order_relaxed);
+    bFirstPersonSetJoined.store(true, std::memory_order_relaxed);
 
     bWritingLayer = true;
 
@@ -576,19 +580,19 @@ static void SuppressFirstPersonSet()
         {
             entry.nComponent = 0;
             entry.nVTable = 0;
-            entry.nSuppressed = 0;
+            entry.nJoined = 0;
             continue;
         }
 
         auto pMask = (uint32_t*)(entry.nComponent + nGraphicFirstPersonMask);
 
-        // Already in the world pass: the one the engine hid. Nothing to save.
-        if (*pMask == 0)
+        // Still in the near pass: nothing to give back.
+        if (*pMask != 0)
             continue;
 
-        entry.nSuppressed = *pMask;
+        entry.nJoined = nNearMask;
         entry.bEngineTouched = false;
-        *pMask = 0;
+        *pMask = nNearMask;
 
         if (PushFirstPersonLayer != nullptr)
             PushFirstPersonLayer(entry.nComponent);
@@ -599,7 +603,7 @@ static void SuppressFirstPersonSet()
 
 static void RestoreFirstPersonSet()
 {
-    if (!bFirstPersonSetSuppressed.exchange(false, std::memory_order_relaxed))
+    if (!bFirstPersonSetJoined.exchange(false, std::memory_order_relaxed))
         return;
 
     std::scoped_lock lock(FirstPersonSetMutex);
@@ -608,13 +612,13 @@ static void RestoreFirstPersonSet()
 
     for (auto& entry : FirstPersonSet)
     {
-        auto nSuppressed = entry.nSuppressed;
+        auto nJoined = entry.nJoined;
         auto bTouched = entry.bEngineTouched;
 
-        entry.nSuppressed = 0;
+        entry.nJoined = 0;
         entry.bEngineTouched = false;
 
-        if (entry.nComponent == 0 || nSuppressed == 0 || bTouched)
+        if (entry.nComponent == 0 || nJoined == 0 || bTouched)
             continue;
 
         if (!IsLiveEntry(entry))
@@ -624,7 +628,7 @@ static void RestoreFirstPersonSet()
             continue;
         }
 
-        *(uint32_t*)(entry.nComponent + nGraphicFirstPersonMask) |= nSuppressed;
+        *(uint32_t*)(entry.nComponent + nGraphicFirstPersonMask) &= ~nJoined;
 
         if (PushFirstPersonLayer != nullptr)
             PushFirstPersonLayer(entry.nComponent);
@@ -641,7 +645,7 @@ static void ForgetFirstPersonSet()
     {
         entry.nComponent = 0;
         entry.nVTable = 0;
-        entry.nSuppressed = 0;
+        entry.nJoined = 0;
         entry.bEngineTouched = false;
     }
 }
@@ -657,13 +661,13 @@ static void UpdateFirstPersonSetForScene()
         return;
     }
 
-    // A seat is the engine's own split, already answered by the near pass fade; suppressing there
+    // A seat is the engine's own split, already answered by the near pass fade; joining there
     // fights it. Boats and gliders reach a scene context while mounting.
     auto bScene = nNarrowContext.load(std::memory_order_relaxed) == NARROW_CUTSCENE
         && fVehicleFovWeight.load(std::memory_order_relaxed) <= 0.0f;
 
     if (bScene)
-        SuppressFirstPersonSet();
+        JoinFirstPersonSet();
     else
         RestoreFirstPersonSet();
 }
@@ -741,8 +745,8 @@ static void HoldFirstPersonLayer(SafetyHookContext& regs)
     auto pMask = (uint32_t*)(regs.esp + 4);
     auto bEnable = *(uint8_t*)(regs.esp + 8) != 0;
 
-    // While suppressed, the engine's own change outranks our copy: mark it, never hand it back.
-    if (bFirstPersonSetSuppressed.load(std::memory_order_relaxed))
+    // While joined, the engine's own change outranks ours: mark it, never take ours back over it.
+    if (bFirstPersonSetJoined.load(std::memory_order_relaxed))
     {
         std::scoped_lock lock(FirstPersonSetMutex);
 
