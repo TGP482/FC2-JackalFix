@@ -26,8 +26,31 @@ static constexpr float fReferenceDelta = 1.0f / 30.0f;
 // Floor for the support probe's delta time; the probe travels 1 m/s, so also its reach, 33.3mm.
 static constexpr float fSupportProbeMinDelta = fReferenceDelta;
 
-// Delta time argument relative to ESP at the first instruction: return address, owner, frame time.
-static constexpr uint32_t nRootMotionDeltaSlot = 0x08;
+// FUN_100ACD10 once it has stored the velocity, ESI still the owner: frame time and velocity out.
+static constexpr uint32_t nRootMotionDeltaSlot = 0x28;
+static constexpr uint32_t nRootMotionVelocitySlot = 0x2C;
+static constexpr ptrdiff_t nRootMotionVelocityStored = 0x09;
+
+// The owner's animation: the root it wants, the body's position it started from, and their
+// difference, the root motion the engine divides by the frame time.
+static constexpr uint32_t nOwnerAnimation = 0x14;
+static constexpr uint32_t nAnimationRootOut = 0x1A60;
+static constexpr uint32_t nAnimationRootIn = 0x1E30;
+static constexpr uint32_t nAnimationRootMotion = 0x1EF0;
+
+// The engine's own speed ceiling.
+static constexpr float fRootMotionMaxSpeed = 20.0f;
+
+// A wanted root this far from the last one is a placement, not a step.
+static constexpr float fRootMotionPlacement = 2.0f;
+
+// Longest an owner's last wanted root is kept after it last moved; only bounds the table.
+static constexpr ULONGLONG nRootMotionForgetMs = 5000;
+
+// Most AI movement ticks one frame may catch up on; past that a hitch is dropped.
+static constexpr int nMaxMoveTicks = 3;
+
+static constexpr float fTwoPi = 6.2831853f;
 
 // Into the counter's step patterns: the TEST of the steps-left field, not the load ahead of it,
 // whose write the trampoline would overwrite.
@@ -59,7 +82,9 @@ static thread_local float RagdollTransform[16];
 
 static SafetyHookInline InAirChangeHook{};
 static SafetyHookInline CheckSupportHook{};
-static SafetyHookMid RootMotionSpeedHook{};
+static SafetyHookMid RootMotionVelocityHook{};
+static SafetyHookInline AiMoveHook{};
+static SafetyHookInline ApplyMoveHook{};
 static SafetyHookMid GuiSoundHook{};
 static SafetyHookMid CounterStepUpHook{};
 static SafetyHookMid CounterStepDownHook{};
@@ -180,13 +205,218 @@ static void __fastcall CheckSupport(void* pThis, void* pEdx, uint8_t* pStepInfo,
     *pDelta = fOriginal;
 }
 
-// FUN_100ACD10 at its first instruction, arguments still where the caller pushed them.
-static void RootMotionSpeed(SafetyHookContext& regs)
+struct Vector3
 {
-    auto* pDelta = reinterpret_cast<float*>(regs.esp + nRootMotionDeltaSlot);
+    float x;
+    float y;
+    float z;
+};
 
-    if (*pDelta > 0.0f && *pDelta < fReferenceDelta)
-        *pDelta = fReferenceDelta;
+static Vector3 ReadVector(uintptr_t nAddress)
+{
+    const auto* p = reinterpret_cast<const float*>(nAddress);
+    return { p[0], p[1], p[2] };
+}
+
+static float Length(const Vector3& v)
+{
+    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+struct RootMotionHistory
+{
+    Vector3 LastRootOut;
+    ULONGLONG nLastSeen;
+};
+
+static std::mutex RootMotionMutex;
+static std::map<uintptr_t, RootMotionHistory> RootMotionHistories;
+static ULONGLONG nRootMotionLastPrune = 0;
+
+// The wanted root from the owner's previous step, or false the first time and after a placement.
+static bool SwapLastRootOut(uintptr_t nOwner, const Vector3& rootOut, Vector3& lastRootOut)
+{
+    const auto nNow = GetTickCount64();
+
+    std::scoped_lock lock(RootMotionMutex);
+
+    auto [it, bNew] = RootMotionHistories.try_emplace(nOwner, RootMotionHistory{ rootOut, nNow });
+    lastRootOut = it->second.LastRootOut;
+    it->second.LastRootOut = rootOut;
+    it->second.nLastSeen = nNow;
+
+    if (nNow - nRootMotionLastPrune > nRootMotionForgetMs)
+    {
+        nRootMotionLastPrune = nNow;
+        for (auto old = RootMotionHistories.begin(); old != RootMotionHistories.end();)
+        {
+            const auto bStale = nNow - old->second.nLastSeen > nRootMotionForgetMs;
+            old = bStale ? RootMotionHistories.erase(old) : std::next(old);
+        }
+    }
+
+    const Vector3 step{ rootOut.x - lastRootOut.x, rootOut.y - lastRootOut.y, rootOut.z - lastRootOut.z };
+    return !bNew && Length(step) < fRootMotionPlacement;
+}
+
+// The engine divides root motion, wanted root minus body, by the frame time. Its step since the last
+// wanted root is per frame, but the gap the body left behind persists, and correcting that per frame
+// drives a blocked body ten times harder at 300fps. The gap is closed at the 30fps rate instead. AI
+// arrives here on its 30Hz tick, so this is left with the player's scripted scenes.
+static void RootMotionVelocity(SafetyHookContext& regs)
+{
+    const auto nOwner = regs.esi;
+    if (nOwner == 0)
+        return;
+
+    const auto nAnimation = *reinterpret_cast<uintptr_t*>(nOwner + nOwnerAnimation);
+    if (nAnimation == 0)
+        return;
+
+    const auto rootOut = ReadVector(nAnimation + nAnimationRootOut);
+    const auto rootIn = ReadVector(nAnimation + nAnimationRootIn);
+
+    // Kept every step, so the history is current whenever the frame rate climbs.
+    Vector3 lastRootOut{};
+    if (!SwapLastRootOut(nOwner, rootOut, lastRootOut))
+        lastRootOut = rootIn;
+
+    // At 30fps or below, and with no root motion, the engine's own answer is the 30fps one.
+    const auto fDelta = *reinterpret_cast<float*>(regs.esp + nRootMotionDeltaSlot);
+    if (fDelta <= 0.0f || fDelta >= fReferenceDelta)
+        return;
+
+    if (Length(ReadVector(nAnimation + nAnimationRootMotion)) <= 0.0f)
+        return;
+
+    Vector3 velocity{
+        (rootOut.x - lastRootOut.x) / fDelta + (lastRootOut.x - rootIn.x) / fReferenceDelta,
+        (rootOut.y - lastRootOut.y) / fDelta + (lastRootOut.y - rootIn.y) / fReferenceDelta,
+        (rootOut.z - lastRootOut.z) / fDelta + (lastRootOut.z - rootIn.z) / fReferenceDelta,
+    };
+
+    const auto fSpeed = Length(velocity);
+    if (fSpeed > fRootMotionMaxSpeed)
+    {
+        const auto fScale = fRootMotionMaxSpeed / fSpeed;
+        velocity = { velocity.x * fScale, velocity.y * fScale, velocity.z * fScale };
+    }
+
+    auto* pVelocity = *reinterpret_cast<float**>(regs.esp + nRootMotionVelocitySlot);
+    pVelocity[0] = velocity.x;
+    pVelocity[1] = velocity.y;
+    pVelocity[2] = velocity.z;
+}
+
+// An AI pawn's movement on 30Hz ticks: the velocity a tick decides is held until the next, as at
+// 30fps, and the heading is interpolated between the last two so turning stays smooth.
+struct AiMoveState
+{
+    float fCarry = 0.0f;
+    float Velocity[3]{};
+    float fYawFrom = 0.0f;
+    float fYawTo = 0.0f;
+    bool bTicked = false;
+    ULONGLONG nLastSeen = 0;
+};
+
+static std::mutex AiMoveMutex;
+static std::map<uintptr_t, AiMoveState> AiMoveStates;
+static ULONGLONG nAiMoveLastPrune = 0;
+
+// The tick in flight on this thread, and what it handed the controller.
+static thread_local void* pTickingPawn = nullptr;
+static thread_local bool bTickApplied = false;
+static thread_local float TickVelocity[3]{};
+static thread_local float fTickYaw = 0.0f;
+
+// Map nodes stay put, and only states idle for seconds are pruned, so the reference outlives the lock.
+static AiMoveState& AiMoveStateFor(void* pPawn)
+{
+    const auto nNow = GetTickCount64();
+
+    std::scoped_lock lock(AiMoveMutex);
+
+    if (nNow - nAiMoveLastPrune > nRootMotionForgetMs)
+    {
+        nAiMoveLastPrune = nNow;
+        for (auto it = AiMoveStates.begin(); it != AiMoveStates.end();)
+        {
+            const auto bStale = nNow - it->second.nLastSeen > nRootMotionForgetMs;
+            it = bStale ? AiMoveStates.erase(it) : std::next(it);
+        }
+    }
+
+    auto& state = AiMoveStates[reinterpret_cast<uintptr_t>(pPawn)];
+    state.nLastSeen = nNow;
+    return state;
+}
+
+static float LerpAngle(float fFrom, float fTo, float fWeight)
+{
+    return fFrom + std::remainder(fTo - fFrom, fTwoPi) * fWeight;
+}
+
+// The beautifier's hand off of velocity and heading to the character controller, __thiscall.
+static void __fastcall ApplyMove(void* pThis, void* pEdx, float* pVelocity, float* pYaw)
+{
+    if (pThis == pTickingPawn)
+    {
+        std::copy_n(pVelocity, 3, TickVelocity);
+        fTickYaw = *pYaw;
+        bTickApplied = true;
+    }
+
+    ApplyMoveHook.fastcall(pThis, pEdx, pVelocity, pYaw);
+}
+
+static void TickAiMove(void* pThis, void* pEdx, AiMoveState& state)
+{
+    pTickingPawn = pThis;
+    bTickApplied = false;
+
+    AiMoveHook.fastcall(pThis, pEdx, fReferenceDelta);
+
+    pTickingPawn = nullptr;
+
+    if (!bTickApplied)
+        return;
+
+    std::copy_n(TickVelocity, 3, state.Velocity);
+    state.fYawFrom = state.bTicked ? state.fYawTo : fTickYaw;
+    state.fYawTo = fTickYaw;
+    state.bTicked = true;
+}
+
+// CPawnBeautifierThird's movement update, __thiscall with the frame time. At 30fps or below the
+// engine's own frame is the tick.
+static void __fastcall AiMove(void* pThis, void* pEdx, float fDelta)
+{
+    if (fDelta <= 0.0f || fDelta >= fReferenceDelta)
+    {
+        AiMoveHook.fastcall(pThis, pEdx, fDelta);
+        return;
+    }
+
+    auto& state = AiMoveStateFor(pThis);
+
+    // A new pawn ticks at once, so it is never left a frame without orders.
+    state.fCarry += state.bTicked ? fDelta : fReferenceDelta;
+
+    for (int nTick = 0; nTick < nMaxMoveTicks && state.fCarry >= fReferenceDelta; nTick++)
+    {
+        state.fCarry -= fReferenceDelta;
+        TickAiMove(pThis, pEdx, state);
+    }
+
+    if (state.fCarry >= fReferenceDelta)
+        state.fCarry = 0.0f;
+
+    if (!state.bTicked)
+        return;
+
+    auto fYaw = LerpAngle(state.fYawFrom, state.fYawTo, state.fCarry / fReferenceDelta);
+    ApplyMoveHook.fastcall(pThis, pEdx, state.Velocity, &fYaw);
 }
 
 // The ragdoll's world pose read hands each bone its body's last fixed step. Every other body is drawn
@@ -223,9 +453,19 @@ public:
             if (auto* p = dunia_find("55 8B EC 83 E4 F0 81 EC 14 01 00 00 A1 ? ? ? ? 53 8B 1D ? ? ? ? 56 57 8B F1 50 89 74 24 4C FF D3 8B C8 8B 79 04"))
                 CheckSupportHook = safetyhook::create_inline(p, CheckSupport);
 
-            // Root motion to desired velocity, matched from entry through the two out-parameter LEAs.
-            if (auto* p = dunia_find("83 EC 1C 56 8B 74 24 24 8D 44 24 04 50 8D 4C 24 0C 51 8B CE E8 ? ? ? ? F3 0F 10 54 24 28"))
-                RootMotionSpeedHook = safetyhook::create_mid(p, RootMotionSpeed);
+            // CPawnBeautifierThird's movement update, matched from entry through its minimum delta load,
+            // and the beautifiers' velocity and heading hand off, from entry through its first call.
+            auto* pAiMove = dunia_find("83 EC 74 53 55 C7 44 24 20 00 00 00 00 F3 0F 10 05");
+            auto* pApplyMove = dunia_find("83 EC 24 55 56 57 8B F9 8B 77 08 8B 6E 0C 83 46 08 01 8B CD E8");
+            if (pAiMove != nullptr && pApplyMove != nullptr)
+            {
+                ApplyMoveHook = safetyhook::create_inline(pApplyMove, ApplyMove);
+                AiMoveHook = safetyhook::create_inline(pAiMove, AiMove);
+            }
+
+            // Root motion to desired velocity, at the store of the velocity's last component.
+            if (auto* p = dunia_find("F3 0F 59 D8 F3 0F 11 58 08 8B 76 08 83 46 08 01 57", nRootMotionVelocityStored))
+                RootMotionVelocityHook = safetyhook::create_mid(p, RootMotionVelocity);
 
             // The GUI element's play, matched from the id fetch through the call.
             auto guiSoundPattern = dunia_pattern("56 E8 ? ? ? ? 8B F0 83 C4 04 3B 35 ? ? ? ? 74 1C E8 ? ? ? ? D9 EE 8B 10 51 D9 1C 24 6A 00 6A 0C 8B C8 8B 82 9C 00 00 00 56 FF D0 5E 83 C4 20 C2 04 00");
