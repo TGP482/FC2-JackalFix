@@ -41,6 +41,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
   </table>
 </div>
 
+- **Subpixel Morphological Antialiasing (SMAA)** - Enables SMAA to smooth jagged edges across the whole frame with a softer image. SMAA also smooths alpha-tested edges such as fences and foliage, and can be combined with MSAA.
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures instead of using the game's inconsistent defaults.
 - **Shadow Filtering** - 
 - **Rim Lighting** - Toggles the rim lighting glow on the edges of characters, mainly visible at night.

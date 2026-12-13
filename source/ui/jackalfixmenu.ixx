@@ -440,6 +440,7 @@ static const MenuRow GraphicsRows[]
 {
     Heading(L"GRAPHICS"),
     Boolean(L"Improved Utilisation", PREF_UTILISATION, "Graphics", "ImprovedUtilisation"),
+    Boolean(L"SMAA", PREF_SMAA, "Graphics", "SMAA"),
     Enumeration(L"Anisotropic Filtering", PREF_ANISOTROPICFILTERING, "Graphics", "AnisotropicFiltering",
                 AnisotropyValues, AnisotropyLabels),
     Enumeration(L"Shadow Filtering", PREF_SHADOWFILTERING, "Graphics", "ShadowFiltering",
@@ -679,6 +680,7 @@ static const PrefDefault PrefDefaults[]
     { PREF_MAXFRAMERATE,            1   },
     { PREF_FPSCOUNTER,              0   },
 
+    { PREF_SMAA,                    0   },
     { PREF_ANISOTROPICFILTERING,    16  },
     { PREF_SHADOWFILTERING,         1   },
     { PREF_RIMLIGHTING,             1   },

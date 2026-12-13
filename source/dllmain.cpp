@@ -33,6 +33,7 @@ import shadowfilter;
 import rimlighting;
 import postfx;
 import saturation;
+import smaa;
 import consolegamma;
 import volumetrics;
 import volumetricclouds;

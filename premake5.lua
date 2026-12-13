@@ -78,6 +78,7 @@ workspace "FC2JackalFix"
    includedirs { "external/injector/zydis" }
    includedirs { "external/inireader" }
    includedirs { "external/imgui" }
+   includedirs { "external/smaa" }
    files { "external/hooking/Hooking.Patterns.h", "external/hooking/Hooking.Patterns.cpp" }
    -- Listed one by one rather than globbed. Wildcards over the submodules produced a project with
    -- no safetyhook or zydis sources in it at all, which compiles fine and only fails at link time

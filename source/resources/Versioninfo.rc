@@ -76,4 +76,9 @@ END
 //
 2 RT_MANIFEST "ComCtl6.manifest"
 
+//
+// SMAA's reference shader, compiled at run time by smaa.ixx.
+//
+SMAA_HLSL RCDATA "..\\..\\external\\smaa\\SMAA.hlsl"
+
 #endif    // not APSTUDIO_INVOKED

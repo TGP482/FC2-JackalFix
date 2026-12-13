@@ -38,6 +38,7 @@ export enum Pref
     PREF_LARGEADDRESSAWARE,
     PREF_PAUSEONFOCUSLOSS,
     PREF_MAXFRAMERATE,
+    PREF_SMAA,
     PREF_ANISOTROPICFILTERING,
     PREF_SHADOWFILTERING,
     PREF_RIMLIGHTING,
@@ -160,6 +161,7 @@ private:
     static void ReadGraphics(CIniReader& iniReader)
     {
         mPrefs[PREF_UTILISATION] = ReadInt(iniReader, "Graphics", "ImprovedUtilisation", 1, 0, 1);
+        mPrefs[PREF_SMAA] = ReadInt(iniReader, "Graphics", "SMAA", 0, 0, 1);
         mPrefs[PREF_ANISOTROPICFILTERING] = ReadInt(iniReader, "Graphics", "AnisotropicFiltering", 16, 0, 16);
         mPrefs[PREF_SHADOWFILTERING] = ReadInt(iniReader, "Graphics", "ShadowFiltering", 1, 0, 1);
         mPrefs[PREF_RIMLIGHTING] = ReadInt(iniReader, "Graphics", "RimLighting", 1, 0, 1);
