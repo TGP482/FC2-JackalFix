@@ -94,7 +94,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - **Controller** - Controller with SDL3 support and additional features.
 - **Controller Look Sensitivity** - Adjusts controller look sensitivity beyond the in-game slider.
 - **Aim Assist** - Enables or disables controller aim assist.
-- **Vibration** - Restores controller vibration support.
+- **Vibration** - Restores controller vibration support, with its strength adjustable from 0% to 200%.
 - **Prompts** - Restored Xbox 360 button prompts.
 
 ### Jackal Fixes

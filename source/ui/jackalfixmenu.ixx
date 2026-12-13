@@ -500,7 +500,8 @@ static const MenuRow ControllerRows[]
     Range  (L"Look Sensitivity", PREF_CONTROLLERLOOKSENSITIVITY, "Controller", "ControllerLookSensitivity",
             VALUE_FLOAT, 10, 500, 10, 100.0f, L"%.1f"),
     Boolean(L"Aim Assist",         PREF_AIMASSIST,          "Controller", "AimAssist"),
-    Boolean(L"Vibration",          PREF_VIBRATION,          "Controller", "Vibration"),
+    Range  (L"Vibration",          PREF_VIBRATION,          "Controller", "Vibration",
+            VALUE_INT, 0, 200, 10, 1.0f, L"%d%%"),
     Boolean(L"Controller Prompts", PREF_CONTROLLERPROMPTS,  "Controller", "ControllerPrompts"),
     Boolean(L"Aim Toggle",         PREF_AIMTOGGLECONTROLLER, "Controller", "AimToggle"),
 };
@@ -711,7 +712,7 @@ static const PrefDefault PrefDefaults[]
 
     { PREF_CONTROLLERLOOKSENSITIVITY, 100 },
     { PREF_AIMASSIST,               1   },
-    { PREF_VIBRATION,               1   },
+    { PREF_VIBRATION,               100 },
     { PREF_CONTROLLERPROMPTS,       1   },
     { PREF_AIMTOGGLECONTROLLER,     1   },
 

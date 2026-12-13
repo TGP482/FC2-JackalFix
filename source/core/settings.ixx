@@ -218,7 +218,7 @@ private:
         mPrefs[PREF_CONTROLLERLOOKSENSITIVITY] =
             ReadOptionalFloat(iniReader, "Controller", "ControllerLookSensitivity", 1.0f, 0.01f, 5.0f);
         mPrefs[PREF_AIMASSIST] = ReadInt(iniReader, "Controller", "AimAssist", 1, 0, 1);
-        mPrefs[PREF_VIBRATION] = ReadInt(iniReader, "Controller", "Vibration", 1, 0, 1);
+        mPrefs[PREF_VIBRATION] = ReadInt(iniReader, "Controller", "Vibration", 100, 0, 200);
         mPrefs[PREF_CONTROLLERPROMPTS] = ReadInt(iniReader, "Controller", "ControllerPrompts", 1, 0, 1);
 
         const auto nAimToggle = std::get<int32_t>(mPrefs[PREF_AIMTOGGLE]);

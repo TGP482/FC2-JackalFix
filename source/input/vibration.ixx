@@ -10,8 +10,8 @@ import dunia;
 import inputdevice;
 import settings;
 
-// Controller vibration, restored from the Xbox 360 build.
-static bool bVibration = true;
+// Controller vibration, restored from the Xbox 360 build, as a percentage of the shipped strength.
+static int nVibrationPercent = 100;
 
 // CCameraShakeAndPadRumbleComponent::EvalCurve.
 using EvalCurve_t = float(__thiscall*)(void* self, int nCurveIndex);
@@ -40,7 +40,8 @@ static float Amplitude(void* self, int nCurveIndex)
     if (!std::isfinite(fValue))
         return 0.0f;
 
-    return std::clamp(fValue, 0.0f, 1.0f);
+    const auto fShipped = std::clamp(fValue, 0.0f, 1.0f);
+    return std::clamp(fShipped * static_cast<float>(nVibrationPercent) / 100.0f, 0.0f, 1.0f);
 }
 
 class Vibration
@@ -65,7 +66,7 @@ public:
             static auto ShakeEntryHook = safetyhook::create_mid(apply.get_first(0), [](SafetyHookContext& regs)
             {
                 // Fall through with zeros so a pad that stops being the active device goes quiet.
-                if (!bVibration || !IsPadActiveDevice())
+                if (nVibrationPercent == 0 || !IsPadActiveDevice())
                 {
                     fMotorLF = 0.0f;
                     fMotorHF = 0.0f;
@@ -84,7 +85,7 @@ public:
                 *reinterpret_cast<float*>(regs.esp + 4) = fMotorHF;
             });
 
-            BindBool(bVibration, PREF_VIBRATION);
+            BindInt(nVibrationPercent, PREF_VIBRATION);
         };
     }
 } Vibration;
