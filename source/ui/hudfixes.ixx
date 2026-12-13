@@ -410,6 +410,19 @@ static bool bOverlayPage = false;
 
 static bool bConsoleStripPage = false;
 
+// Corner test per element, decided on its first quad: a text field's lower lines leave the corner
+// but stay with the rest of it. Cleared at each page.
+struct CornerElement
+{
+    bool bKnown;
+    void* pPage;
+    float fGroupX;
+    float fGroupY;
+    bool bMoves;
+};
+
+static CornerElement LastCornerElement = {};
+
 static float fOverlayDeltaLeft = 0.0f;
 static float fOverlayDeltaRight = 0.0f;
 static float fOverlayRightZone = fOverlayRightZoneMin;
@@ -529,6 +542,7 @@ static void ApplyCanvas(SafetyHookContext& regs)
     bAnchorPage = false;
     bOverlayPage = bPageCorrected && !bGameplayHudPage && IsKnownPackage(pPackage, pOverlayPackages, nOverlayPackages);
     bConsoleStripPage = false;
+    LastCornerElement.bKnown = false;
 
     if (!bPageCorrected)
         return;
@@ -688,6 +702,18 @@ static bool IsEdgeElement(float fGroupX, float fGroupY, float fLeft, float fRigh
     return true;
 }
 
+static bool IsCornerElement(float fGroupX, float fGroupY, float fRight, float fBottom)
+{
+    auto& last = LastCornerElement;
+    const bool bSameElement = last.bKnown && last.pPage == pCurrentPage
+        && last.fGroupX == fGroupX && last.fGroupY == fGroupY;
+
+    if (!bSameElement)
+        last = { true, pCurrentPage, fGroupX, fGroupY, fRight <= fCornerMaxX && fBottom <= fCornerMaxY };
+
+    return last.bMoves;
+}
+
 // 0x105FAD67, between the last vertex write and the divide. ESI is magma::Render.
 // Quad not widget: magma::Area has no extent, and every quad of an element shares its translation.
 static void ShiftQuad(SafetyHookContext& regs)
@@ -758,7 +784,7 @@ static void ShiftQuad(SafetyHookContext& regs)
         // Strip page: version line right, everything else left. Other overlay pages: corner only.
         if (bConsoleStripPage)
             Move(pRender, nRenderVertexX, (fGroupX > fOverlayRightZone) ? fOverlayDeltaRight : fOverlayDeltaLeft);
-        else if (fRight <= fCornerMaxX && fBottom <= fCornerMaxY)
+        else if (IsCornerElement(fGroupX, fGroupY, fRight, fBottom))
             Move(pRender, nRenderVertexX, fOverlayDeltaLeft);
 
         return;
