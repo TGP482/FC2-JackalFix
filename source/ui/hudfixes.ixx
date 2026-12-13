@@ -411,7 +411,8 @@ static bool bOverlayPage = false;
 static bool bConsoleStripPage = false;
 
 // Corner test per element, decided on its first quad: a text field's lower lines leave the corner
-// but stay with the rest of it. Cleared at each page.
+// but stay with the rest of it. Only elements placed left of the content box, as the debug text is;
+// the end credits scroll through the corner from inside it. Cleared at each page.
 struct CornerElement
 {
     bool bKnown;
@@ -709,7 +710,7 @@ static bool IsCornerElement(float fGroupX, float fGroupY, float fRight, float fB
         && last.fGroupX == fGroupX && last.fGroupY == fGroupY;
 
     if (!bSameElement)
-        last = { true, pCurrentPage, fGroupX, fGroupY, fRight <= fCornerMaxX && fBottom <= fCornerMaxY };
+        last = { true, pCurrentPage, fGroupX, fGroupY, fGroupX < 0.0f && fRight <= fCornerMaxX && fBottom <= fCornerMaxY };
 
     return last.bMoves;
 }
