@@ -43,7 +43,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 
 - **Subpixel Morphological Antialiasing (SMAA)** - Enables SMAA to smooth jagged edges across the whole frame with a softer image. SMAA also smooths alpha-tested edges such as fences and foliage, and can be combined with MSAA.
 - **Anisotropic Filtering** - Forces the selected anisotropic filtering level on all textures instead of using the game's inconsistent defaults.
-- **Shadow Filtering** - 
+- **Shadow Filtering** - Choose between Soft, the game's own shadow edges, or Sharp.
 - **Rim Lighting** - Toggles the rim lighting glow on the edges of characters, mainly visible at night.
 - **Sprint And Aim Blur** - Toggles the screen blur while sprinting and while aiming down sights.
 - **Saturation** - Adjust the saturation levels from the game's 0.5 default, range: 0.0 - 1.0.
@@ -141,7 +141,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - Fixed an issue where the DLC ATV and Utility Truck only ever spawned in one colour, while their multiplayer counterparts came in the full range.
 - Fixed a case where the player could no longer save their game after completing certain missions.
 - Fixed an issue where buddies were not considered missing if the player helped Father Maliya at the church.
-- Fixed an issue with tape 9 repeating . 
+- Fixed an issue with tape 9 repeating. 
 ### Content Unlocks
 - **Predecessor Tapes Unlock** - Unlocks the seven Predecessor Tape missions, which were originally bonus content available through Ubisoft's servers.
 - **Machetes Unlock** - Unlocks the Primitive and Homemade machete skins, which were originally bonus content available through Ubisoft's servers.
