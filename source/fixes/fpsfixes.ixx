@@ -37,12 +37,33 @@ static constexpr ptrdiff_t nCounterStepTest = 0x0E;
 static constexpr ptrdiff_t nGuiSoundCompare = 0x0B;
 static constexpr ptrdiff_t nGuiSoundNotFound = 0x0D;
 
+// hkpRigidBody.
+static constexpr uint32_t nBodyWorld = 0x08;
+static constexpr uint32_t nBodyMotion = 0xD0;
+static constexpr uint32_t nBodyTransform = 0xE0;
+
+// hkpWorld to its simulation, whose current time trails the last fixed step by the frame's remainder.
+static constexpr uint32_t nWorldSimulation = 0x08;
+static constexpr uint32_t nSimulationCurrentTime = 0x14;
+
+// Into the ragdoll pose pattern: the LEA after the transform is pushed and the x87 stack is popped.
+static constexpr ptrdiff_t nRagdollTransformPushed = 0x14;
+
+// hkpMotion::approxTransformAt, callee cleans the time and the output.
+using ApproxTransformAt_t = void(__fastcall*)(void* pMotion, void* pEdx, float fTime, float* pTransformOut);
+
+static ApproxTransformAt_t ApproxTransformAt = nullptr;
+
+// Per thread, as poses can be read from more than one job at once.
+static thread_local float RagdollTransform[16];
+
 static SafetyHookInline InAirChangeHook{};
 static SafetyHookInline CheckSupportHook{};
 static SafetyHookMid RootMotionSpeedHook{};
 static SafetyHookMid GuiSoundHook{};
 static SafetyHookMid CounterStepUpHook{};
 static SafetyHookMid CounterStepDownHook{};
+static SafetyHookMid RagdollTransformHook{};
 
 // The id the fetch answers when there is no sound, read out of the compare.
 static const int32_t* pGuiSoundNotFound = nullptr;
@@ -168,6 +189,25 @@ static void RootMotionSpeed(SafetyHookContext& regs)
         *pDelta = fReferenceDelta;
 }
 
+// The ragdoll's world pose read hands each bone its body's last fixed step. Every other body is drawn
+// at the world's current time instead, so the bone gets that transform too.
+static void RagdollTransformAt(SafetyHookContext& regs)
+{
+    auto* pPushed = reinterpret_cast<uintptr_t*>(regs.esp);
+    const auto nBody = *pPushed - nBodyTransform;
+    const auto nWorld = *reinterpret_cast<uintptr_t*>(nBody + nBodyWorld);
+
+    if (nWorld == 0)
+        return;
+
+    const auto nSimulation = *reinterpret_cast<uintptr_t*>(nWorld + nWorldSimulation);
+    const auto fTime = *reinterpret_cast<float*>(nSimulation + nSimulationCurrentTime);
+    auto* pMotion = reinterpret_cast<void*>(nBody + nBodyMotion);
+
+    ApproxTransformAt(pMotion, nullptr, fTime, RagdollTransform);
+    *pPushed = reinterpret_cast<uintptr_t>(RagdollTransform);
+}
+
 class FpsFixes
 {
 public:
@@ -201,6 +241,15 @@ public:
 
             if (auto* p = dunia_find("F3 0F 10 86 B8 02 00 00 8B 86 C0 02 00 00 85 C0 F3 0F 5C 44 24 28 F3 0F 11 86 B8 02 00 00 76 50 83 86 CC 02 00 00 FF", nCounterStepTest))
                 CounterStepDownHook = safetyhook::create_mid(p, CounterStep);
+
+            ApproxTransformAt = reinterpret_cast<ApproxTransformAt_t>(
+                dunia_find("8B 44 24 08 D9 44 24 04 50 51 83 C1 50 D9 1C 24 E8"));
+
+            // The pose read's bone with a body, matched from the body lookup through the transform call.
+            auto* pRagdollTransform = dunia_find("8B 56 08 8B 04 82 85 C0 74 2C 05 E0 00 00 00 DD D9 50 DD D8 8D 4F D8 E8",
+                nRagdollTransformPushed);
+            if (ApproxTransformAt != nullptr && pRagdollTransform != nullptr)
+                RagdollTransformHook = safetyhook::create_mid(pRagdollTransform, RagdollTransformAt);
         };
     }
 } FpsFixes;
