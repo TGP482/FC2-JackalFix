@@ -120,8 +120,9 @@ static std::atomic<uint32_t> nNarrowStamp = 0;
 // Long enough to ride out a stutter, short enough that a load releases the clamp unseen.
 static constexpr uint32_t nNarrowFreshnessMs = 250;
 
-// Whether the near pass follows the camera this frame. Published by the pawn camera hook.
-static std::atomic<bool> bNearPassFollowsCamera = false;
+// How far the near pass has moved onto the camera's FOV for a scene, zero to one, on the world clamp's
+// own blend. Published by the pawn camera hook.
+static std::atomic<float> fNearPassCameraWeight = 0.0f;
 
 // CPawnFOV+0x34, the vehicle channel weight, sampled once a frame: zero on foot, one in a seat.
 static std::atomic<float> fVehicleFovWeight = 0.0f;
@@ -825,28 +826,26 @@ static float NearPassFieldOfView(float fCameraFov, float fAspect)
     if (MapIsInVehicle())
         return fCameraFov;
 
-    // The near pass copies the world's constant block and rewrites only the matrix, so a different
-    // field of view draws against the wrong frustum and slides. A cutscene needs none of it.
-    if (bNearPassFollowsCamera.load(std::memory_order_relaxed))
-        return fCameraFov;
-
     auto fNear = ScaleFov(fCameraFov, ViewmodelScaleFor(fCameraFov, fAspect));
 
-    // In a seat the near pass follows the camera, or the hands are not where the wheel is. Faded
-    // over the seat's own fFOVTransitionTime rather than switched, in tangent space.
+    // In a seat or a scene the near pass follows the camera, or the hands are not where the wheel or
+    // the ladder is. Faded in tangent space, a seat over its own fFOVTransitionTime and a scene over
+    // the world clamp's blend, rather than switched.
     auto fSeat = std::clamp(fVehicleFovWeight.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    if (fSeat <= 0.0f)
+    auto fScene = fNearPassCameraWeight.load(std::memory_order_relaxed);
+    auto fFollow = fSeat > fScene ? fSeat : fScene;
+    if (fFollow <= 0.0f)
         return fNear;
 
-    // Seated, the camera's own number rather than the arithmetic that arrives at it: the tan/atan
-    // round trip lands a few ulps away.
-    if (fSeat >= 1.0f)
+    // Followed fully, the camera's own number rather than the arithmetic that arrives at it: the
+    // tan/atan round trip lands a few ulps away.
+    if (fFollow >= 1.0f)
         return fCameraFov;
 
     auto fNearTan = std::tan(fNear * 0.5f);
     auto fCameraTan = std::tan(fCameraFov * 0.5f);
 
-    return 2.0f * std::atan(fNearTan + (fCameraTan - fNearTan) * fSeat);
+    return 2.0f * std::atan(fNearTan + (fCameraTan - fNearTan) * fFollow);
 }
 
 // No near pass depth reconstruction: rebuilding the depth matrix at +0x260 from +0x210 draws the
@@ -1027,7 +1026,7 @@ static void ResetNarrowBlend()
     nNarrowBlendCamera = 0;
     nNarrowBlendContext = NARROW_NONE;
     ClearNarrowViewmodel();
-    bNearPassFollowsCamera.store(false, std::memory_order_relaxed);
+    fNearPassCameraWeight.store(0.0f, std::memory_order_relaxed);
 }
 
 // Steps the blend in or out; false once it has blended all the way out.
@@ -1041,7 +1040,7 @@ static bool UpdateNarrowBlend(float fDelta, bool bNarrow)
 
     nNarrowBlendContext = NARROW_NONE;
     ClearNarrowViewmodel();
-    bNearPassFollowsCamera.store(false, std::memory_order_relaxed);
+    fNearPassCameraWeight.store(0.0f, std::memory_order_relaxed);
     return false;
 }
 
@@ -1065,6 +1064,10 @@ static void ApplyNarrowBlend(uintptr_t nCameraState)
 
     fNarrowTangentScale.store(fScale, std::memory_order_relaxed);
     fNarrowViewmodelCeiling.store(fFov, std::memory_order_relaxed);
+
+    // The blend out counts, or the viewmodel jumps out of every scene.
+    const auto fSceneWeight = nNarrowBlendContext == NARROW_CUTSCENE ? fWeight : 0.0f;
+    fNearPassCameraWeight.store(fSceneWeight, std::memory_order_relaxed);
 }
 
 // ESI the camera state, EDI the camera, EBP the update's arguments.
@@ -1094,15 +1097,12 @@ static void NarrowCameraFieldOfView(SafetyHookContext& regs)
     {
         nNarrowBlendCamera = regs.edi;
         fNarrowBlend = 0.0f;
+        fNearPassCameraWeight.store(0.0f, std::memory_order_relaxed);
     }
 
-    // So the near pass follows the camera on exactly the frames the world is clamped. The blend out
-    // counts, or the viewmodel jumps out of every scene.
+    // So the near pass follows the camera on exactly the frames the world is clamped.
     if (nContext == NARROW_CUTSCENE)
         nNarrowBlendContext = NARROW_CUTSCENE;
-
-    auto bLeavingScene = fNarrowBlend > 0.0f && nNarrowBlendContext == NARROW_CUTSCENE;
-    bNearPassFollowsCamera.store(nContext == NARROW_CUTSCENE || bLeavingScene, std::memory_order_relaxed);
 
     if (!bNarrow && fNarrowBlend <= 0.0f)
     {
