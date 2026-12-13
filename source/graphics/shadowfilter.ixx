@@ -966,6 +966,8 @@ static constexpr uint32_t nOpMov = 1;
 static constexpr uint32_t nOpAdd = 2;
 static constexpr uint32_t nOpMad = 4;
 static constexpr uint32_t nOpMul = 5;
+static constexpr uint32_t nOpDp3 = 8;
+static constexpr uint32_t nOpMin = 10;
 static constexpr uint32_t nOpDcl = 31;
 static constexpr uint32_t nOpDefb = 47;
 static constexpr uint32_t nOpDefi = 48;
@@ -990,9 +992,11 @@ static constexpr uint32_t nTypeSampler = 10;
 static constexpr uint32_t nRelative = 1u << 13;
 static constexpr uint32_t nIdentity = 0xE4;
 static constexpr uint32_t nModNegate = 1;
+static constexpr uint32_t nSaturate = 1u << 20;
 static constexpr uint32_t nMaxTemps = 32;
 
 // Constants the rewritten receivers read, above anything the game uses. One constant register per instruction.
+static constexpr uint32_t nBlendConst = 220;  // 1, 3, -2 / band, 0
 static constexpr uint32_t nModeConst = 221;   // sharp, 0, 0, 0
 static constexpr uint32_t nCornerConst = 222; // spread x, -spread y, 0.25, 0
 static constexpr uint32_t nSpreadConst = 223; // spread x, spread y, k, 1
@@ -1109,7 +1113,7 @@ static Usage ScanUsage(const Tokens& t, const std::vector<Instruction>& program)
         if (in.nOpcode == nOpDcl || in.nOpcode == nOpDef || in.nOpcode == nOpDefi || in.nOpcode == nOpDefb)
         {
             const uint32_t nParam = t[in.nAt + (in.nOpcode == nOpDcl ? 2 : 1)];
-            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nModeConst)
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nBlendConst)
                 usage.bSafe = false;
             continue;
         }
@@ -1120,7 +1124,7 @@ static Usage ScanUsage(const Tokens& t, const std::vector<Instruction>& program)
                 usage.bSafe = false;
             if (TypeOf(nParam) == nTypeTemp)
                 usage.nTemps = (std::max)(usage.nTemps, (nParam & 0x7FF) + 1);
-            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nModeConst)
+            if (TypeOf(nParam) == nTypeConst && (nParam & 0x7FF) >= nBlendConst)
                 usage.bSafe = false;
         }
     }
@@ -1228,7 +1232,8 @@ static std::vector<Kernel> FindKernels(const Tokens& t, const std::vector<Instru
     return kernels;
 }
 
-// Scratch temps past the game's own: base copy, centre, sample coordinate, sample, sum.
+// Scratch temps past the game's own: base copy, centre, sample coordinate, sample, sum. Then for the cascade
+// blend: next cascade's base, weights (the receiver's, then the blend's), first result, next tap coordinate.
 struct Scratch
 {
     uint32_t b;
@@ -1236,21 +1241,229 @@ struct Scratch
     uint32_t q;
     uint32_t s;
     uint32_t a;
+    uint32_t n;
+    uint32_t w;
+    uint32_t e;
+    uint32_t m;
 };
 
-// texld dst, coord, sampler becomes the tap at the 2048 spacing, four samples past 2048. Sampled with texldl at
-// level 0 inside the branch, as the shadow map has one level.
-static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const Scratch& r)
+static constexpr uint32_t nScratchTemps = 9;
+
+// Where a sun kernel's inputs come from: the receiver's light space position and depth, its cascade weights and
+// the constant registers it builds the slices from. Weights are nested, lane i set for cascade i and every larger
+// one, so the next cascade's weights are the current ones with their first set lane cleared.
+struct CascadeInputs
 {
-    const uint32_t nDst = t[tap.nAt + 1];
-    const uint32_t c = t[tap.nAt + 2] & 0x7FF;
-    const uint32_t nSampler = t[tap.nAt + 3];
+    size_t nPositionAt;
+    uint32_t nPosition;
+    size_t nDepthAt;
+    uint32_t nDepth;
+    size_t nWeightsAt;
+    uint32_t nWeights;
+    uint32_t nSecondSlice;
+    uint32_t nThirdSlice;
+    uint32_t nDepthScales;
+    uint32_t nDepthOffsets;
+    bool bSaturated;
+};
+
+static uint32_t SrcLane(uint32_t nParam, uint32_t nLane)
+{
+    return (nParam >> (16 + nLane * 2)) & 3;
+}
+
+static uint32_t WithSwizzle(uint32_t nParam, uint32_t x, uint32_t y)
+{
+    const uint32_t nSwizzle = x | (y << 2) | (y << 4) | (y << 6);
+    return (nParam & ~(0xFFu << 16)) | (nSwizzle << 16);
+}
+
+// The instruction that last wrote any of the lanes, with nothing branching between. -1 when there is none.
+static ptrdiff_t FindWriter(const Tokens& t, const std::vector<Instruction>& program, size_t nBefore, size_t nFloor,
+                            uint32_t nRegister, uint32_t nLanes)
+{
+    for (size_t k = nBefore; k-- > nFloor;)
+    {
+        const auto& in = program[k];
+        if (IsFlowControl(in.nOpcode))
+            return -1;
+        if (WritesTemp(t, in, nRegister) && ((t[in.nAt + 1] >> 16) & nLanes) != 0)
+            return static_cast<ptrdiff_t>(k);
+    }
+    return -1;
+}
+
+static bool IsPlainSource(uint32_t nParam)
+{
+    return ((nParam >> 24) & 0xF) == 0 && !(nParam & nRelative);
+}
+
+// The slices come from mul s, w.y, c; mad s, w.x, c, s; mad s, w.z, c, s in any order.
+static bool FindSlices(const Tokens& t, const std::vector<Instruction>& program, size_t nUv, size_t nFloor,
+                       uint32_t nSlice, CascadeInputs& inputs)
+{
+    uint32_t Slices[3]{};
+    ptrdiff_t k = static_cast<ptrdiff_t>(nUv);
+    for (int i = 0; i < 3; i++)
+    {
+        k = FindWriter(t, program, static_cast<size_t>(k), nFloor, nSlice, 0xF);
+        if (k < 0)
+            return false;
+
+        const auto& in = program[k];
+        const uint32_t nWeight = t[in.nAt + 2];
+        const uint32_t nConst = t[in.nAt + 3];
+        const uint32_t nLane = SrcLane(nWeight, 0);
+        const bool bShape = (in.nOpcode == nOpMul && in.nParams == 3) || (in.nOpcode == nOpMad && in.nParams == 4);
+        if (!bShape || TypeOf(nWeight) != nTypeTemp || (nWeight & 0x7FF) != inputs.nWeights || nLane > 2)
+            return false;
+        if (TypeOf(nConst) != nTypeConst || !IsPlainSource(nConst))
+            return false;
+        Slices[nLane] = (nConst & 0x7FF) + 1;
+        if (in.nOpcode == nOpMul)
+            break;
+    }
+    if (Slices[1] == 0 || Slices[2] == 0)
+        return false;
+
+    inputs.nSecondSlice = Slices[1] - 1;
+    inputs.nThirdSlice = Slices[2] - 1;
+    return true;
+}
+
+// dp3 d, w, c. Gives the weights register and the constant.
+static bool ReadWeightedConst(const Tokens& t, const Instruction& in, uint32_t& nWeights, uint32_t& nConst)
+{
+    if (in.nOpcode != nOpDp3 || in.nParams != 3)
+        return false;
+
+    const uint32_t nWeight = t[in.nAt + 2];
+    const uint32_t nSource = t[in.nAt + 3];
+    if (TypeOf(nWeight) != nTypeTemp || !IsPlainSource(nWeight) || TypeOf(nSource) != nTypeConst)
+        return false;
+
+    nWeights = nWeight & 0x7FF;
+    nConst = nSource & 0x7FF;
+    return true;
+}
+
+// The kernel base is mad b, b, (1,1,1,0), (0,0,0,1) over uv from mad b.xy, s, position, s.zw and depth from
+// mad d, depth, dp3(w, scales), dp3(w, offsets).
+static bool FindCascadeInputs(const Tokens& t, const std::vector<Instruction>& program, const Kernel& kernel,
+                              size_t nFloor, CascadeInputs& inputs)
+{
+    const uint32_t nBase = kernel.nBase;
+    auto PastBaseFill = [&](uint32_t nLanes)
+    {
+        auto k = FindWriter(t, program, kernel.nFirstWriter, nFloor, nBase, nLanes);
+        const bool bFill = k >= 0 && program[k].nOpcode == nOpMad && (t[program[k].nAt + 2] & 0x7FF) == nBase
+            && TypeOf(t[program[k].nAt + 2]) == nTypeTemp;
+        return bFill ? FindWriter(t, program, static_cast<size_t>(k), nFloor, nBase, nLanes) : k;
+    };
+
+    const auto nUv = PastBaseFill(3);
+    if (nUv < 0 || program[nUv].nOpcode != nOpMad || program[nUv].nParams != 4)
+        return false;
+
+    const auto& uv = program[nUv];
+    const uint32_t nScale = t[uv.nAt + 2];
+    const uint32_t nPosition = t[uv.nAt + 3];
+    const uint32_t nOffset = t[uv.nAt + 4];
+    const bool bSlice = TypeOf(nScale) == nTypeTemp && TypeOf(nOffset) == nTypeTemp
+        && (nScale & 0x7FF) == (nOffset & 0x7FF);
+    if (((t[uv.nAt + 1] >> 16) & 3) != 3 || !bSlice || !IsPlainSource(nPosition))
+        return false;
+    inputs.nPositionAt = static_cast<size_t>(nUv);
+    inputs.nPosition = WithSwizzle(nPosition, SrcLane(nPosition, 0), SrcLane(nPosition, 1));
+
+    // Depth: mov b.zw, d, then d from its mad.
+    const auto nMove = PastBaseFill(4);
+    if (nMove < 0 || program[nMove].nOpcode != nOpMov || TypeOf(t[program[nMove].nAt + 2]) != nTypeTemp)
+        return false;
+    const uint32_t nRef = t[program[nMove].nAt + 2];
+    const uint32_t nRefLane = SrcLane(nRef, 2);
+    const auto nRefWriter = FindWriter(t, program, static_cast<size_t>(nMove), nFloor, nRef & 0x7FF, 1u << nRefLane);
+    if (nRefWriter < 0 || program[nRefWriter].nOpcode != nOpMad || program[nRefWriter].nParams != 4)
+        return false;
+
+    const auto& ref = program[nRefWriter];
+    const uint32_t nDepth = t[ref.nAt + 2];
+    const uint32_t nScales = t[ref.nAt + 3];
+    const uint32_t nOffsets = t[ref.nAt + 4];
+    if (!IsPlainSource(nDepth) || TypeOf(nScales) != nTypeTemp || TypeOf(nOffsets) != nTypeTemp)
+        return false;
+    inputs.nDepthAt = static_cast<size_t>(nRefWriter);
+    inputs.nDepth = WithSwizzle(nDepth, SrcLane(nDepth, nRefLane), SrcLane(nDepth, nRefLane));
+    inputs.bSaturated = (t[ref.nAt + 1] & nSaturate) != 0;
+
+    const uint32_t nScaleLane = SrcLane(nScales, nRefLane);
+    const uint32_t nOffsetLane = SrcLane(nOffsets, nRefLane);
+    const auto nScaleAt = FindWriter(t, program, static_cast<size_t>(nRefWriter), nFloor, nScales & 0x7FF,
+                                     1u << nScaleLane);
+    const auto nOffsetAt = FindWriter(t, program, static_cast<size_t>(nRefWriter), nFloor, nOffsets & 0x7FF,
+                                      1u << nOffsetLane);
+    if (nScaleAt < 0 || nOffsetAt < 0)
+        return false;
+
+    uint32_t nOffsetWeights = 0;
+    if (!ReadWeightedConst(t, program[nScaleAt], inputs.nWeights, inputs.nDepthScales)
+        || !ReadWeightedConst(t, program[nOffsetAt], nOffsetWeights, inputs.nDepthOffsets)
+        || nOffsetWeights != inputs.nWeights)
+        return false;
+    inputs.nWeightsAt = static_cast<size_t>((std::min)(nScaleAt, nOffsetAt));
+
+    return FindSlices(t, program, static_cast<size_t>(nUv), nFloor, nScale & 0x7FF, inputs);
+}
+
+// Once per kernel, past the base copy: the next cascade's base into n and the blend weight into w.xy. The local
+// cascade coordinates are the row tile (3u - cascade, v) and the depth, which spans the cascade's depth range.
+static void EmitCascadeBlend(Tokens& out, const CascadeInputs& inputs, const Scratch& r)
+{
+    const uint32_t nOne = Const(nBlendConst, "xxxx");
+    const uint32_t nZero = Const(nBlendConst, "wwww");
+
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), nZero });
+    Emit(out, nOpMul, { Dst(nTypeTemp, r.q, "y"), Temp(r.w, "xxxx"), Temp(r.w, "yyyy") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "z"), Temp(r.w, "zzzz") });
+    Emit(out, nOpMul, { Dst(nTypeTemp, r.p, "xyzw"), Temp(r.q, "zzzz"), Const(inputs.nThirdSlice, "xyzw") });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.p, "xyzw"), Temp(r.q, "yyyy"), Const(inputs.nSecondSlice, "xyzw"),
+                        Temp(r.p, "xyzw") });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.s, "xy"), Temp(r.p, "xyzw"), Temp(r.n, "xyzw"), Temp(r.p, "zwzw") });
+    Emit(out, nOpDp3, { Dst(nTypeTemp, r.p, "x"), Temp(r.q, "xyzw"), Const(inputs.nDepthScales, "xyzw") });
+    Emit(out, nOpDp3, { Dst(nTypeTemp, r.p, "y"), Temp(r.q, "xyzw"), Const(inputs.nDepthOffsets, "xyzw") });
+    const uint32_t nDepthDst = Dst(nTypeTemp, r.s, "z") | (inputs.bSaturated ? nSaturate : 0);
+    Emit(out, nOpMad, { nDepthDst, Temp(r.n, "zzzz"), Temp(r.p, "xxxx"), Temp(r.p, "yyyy") });
+
+    // Distance to the nearest edge of the cascade, by tile and by depth range.
+    Emit(out, nOpAdd, { Dst(nTypeTemp, r.a, "x"), nOne, Temp(r.w, "xxxx", nModNegate) });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.a, "y"), Temp(r.b, "xxxx"), Const(nBlendConst, "yyyy"),
+                        Temp(r.a, "xxxx", nModNegate) });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.a, "z"), Temp(r.b, "yyyy") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.a, "w"), Temp(r.b, "zzzz") });
+    Emit(out, nOpAdd, { Dst(nTypeTemp, r.p, "yzw"), nOne, Temp(r.a, "xyzw", nModNegate) });
+    Emit(out, nOpMin, { Dst(nTypeTemp, r.p, "yzw"), Temp(r.p, "xyzw"), Temp(r.a, "xyzw") });
+    Emit(out, nOpMin, { Dst(nTypeTemp, r.p, "y"), Temp(r.p, "yyyy"), Temp(r.p, "zzzz") });
+    Emit(out, nOpMin, { Dst(nTypeTemp, r.p, "y"), Temp(r.p, "yyyy"), Temp(r.p, "wwww") });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.a, "x") | nSaturate, Temp(r.p, "yyyy"), Const(nBlendConst, "zzzz"), nOne });
+
+    // Only the first two cascades have one past them.
+    Emit(out, nOpMul, { Dst(nTypeTemp, r.a, "x"), Temp(r.a, "xxxx"), Temp(r.w, "yyyy") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.n, "xyz"), Temp(r.s, "xyzw") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.n, "w"), nOne });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.w, "x"), Temp(r.a, "xxxx") });
+    Emit(out, nOpAdd, { Dst(nTypeTemp, r.w, "y"), nOne, Temp(r.a, "xxxx", nModNegate) });
+}
+
+// texld dst, coord, sampler becomes the tap at the 2048 spacing, four samples past 2048. Sampled with texldl at
+// level 0 inside the branch, as the shadow map has one level. Coordinate c around base, left in a.
+static void EmitKernel(Tokens& out, uint32_t nSampler, uint32_t c, uint32_t nBase, const Scratch& r)
+{
     const uint32_t nZero = Const(nCornerConst, "wwww");
     const uint32_t nQuarter = Const(nCornerConst, "zzzz");
 
     // Sharp: the base alone, which is the kernel centre.
     Emit(out, nOpIfc | nIfGreater, { Const(nModeConst, "xxxx"), Const(nModeConst, "yyyy") });
-    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), Temp(r.b, "xyzw") });
+    Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "xyzw"), Temp(nBase, "xyzw") });
     Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
     Emit(out, nOpTexldl, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.q, "xyzw"), nSampler });
     Emit(out, nOpElse, {});
@@ -1258,8 +1471,8 @@ static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const 
     Emit(out, nOpIfc | nIfGreater, { Const(nSpreadConst, "zzzz"), Const(nSpreadConst, "wwww") });
 
     // The game's step is the atlas texel, times a per cascade scale some receivers apply; k brings it to 2048.
-    Emit(out, nOpAdd, { Dst(nTypeTemp, r.p, "xy"), Temp(c, "xyzw"), Temp(r.b, "xyzw", nModNegate) });
-    Emit(out, nOpMad, { Dst(nTypeTemp, r.p, "xy"), Temp(r.p, "xyzw"), Const(nSpreadConst, "zzzz"), Temp(r.b, "xyzw") });
+    Emit(out, nOpAdd, { Dst(nTypeTemp, r.p, "xy"), Temp(c, "xyzw"), Temp(nBase, "xyzw", nModNegate) });
+    Emit(out, nOpMad, { Dst(nTypeTemp, r.p, "xy"), Temp(r.p, "xyzw"), Const(nSpreadConst, "zzzz"), Temp(nBase, "xyzw") });
     Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "z"), Temp(c, "zzzz") });
     Emit(out, nOpMov, { Dst(nTypeTemp, r.q, "w"), nZero });
 
@@ -1284,7 +1497,26 @@ static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, const 
     Emit(out, nOpTexldl, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.q, "xyzw"), nSampler });
     Emit(out, nOpEndIf, {});
     Emit(out, nOpEndIf, {});
+}
 
+// The kernel tap, faded into the next cascade inside the band.
+static void EmitTap(Tokens& out, const Tokens& t, const Instruction& tap, bool bBlend, const Scratch& r)
+{
+    const uint32_t nDst = t[tap.nAt + 1];
+    const uint32_t c = t[tap.nAt + 2] & 0x7FF;
+    const uint32_t nSampler = t[tap.nAt + 3];
+    EmitKernel(out, nSampler, c, r.b, r);
+
+    if (bBlend)
+    {
+        Emit(out, nOpIfc | nIfGreater, { Temp(r.w, "xxxx"), Const(nBlendConst, "wwww") });
+        Emit(out, nOpMul, { Dst(nTypeTemp, r.e, "xyzw"), Temp(r.a, "xyzw"), Temp(r.w, "yyyy") });
+        Emit(out, nOpAdd, { Dst(nTypeTemp, r.m, "xyzw"), Temp(c, "xyzw"), Temp(r.b, "xyzw", nModNegate) });
+        Emit(out, nOpAdd, { Dst(nTypeTemp, r.m, "xyzw"), Temp(r.m, "xyzw"), Temp(r.n, "xyzw") });
+        EmitKernel(out, nSampler, r.m, r.n, r);
+        Emit(out, nOpMad, { Dst(nTypeTemp, r.a, "xyzw"), Temp(r.a, "xyzw"), Temp(r.w, "xxxx"), Temp(r.e, "xyzw") });
+        Emit(out, nOpEndIf, {});
+    }
     Emit(out, nOpMov, { nDst, Temp(r.a, "xyzw") });
 }
 
@@ -1307,18 +1539,63 @@ static bool RewriteKernel(const DWORD* pCode, Tokens& out)
 
     const auto usage = ScanUsage(t, program);
     const auto kernels = FindKernels(t, program);
-    if (kernels.empty() || !usage.bSafe || usage.nTemps + 5 > nMaxTemps)
+    if (kernels.empty() || !usage.bSafe || usage.nTemps + nScratchTemps > nMaxTemps)
         return false;
 
-    const Scratch r{ usage.nTemps, usage.nTemps + 1, usage.nTemps + 2, usage.nTemps + 3, usage.nTemps + 4 };
+    const uint32_t f = usage.nTemps;
+    const Scratch r{ f, f + 1, f + 2, f + 3, f + 4, f + 5, f + 6, f + 7, f + 8 };
+
+    // Position, depth and weights are copied out where the receiver reads them, before they are overwritten.
+    struct Copy
+    {
+        size_t nInstruction;
+        uint32_t nDst;
+        uint32_t nSrc;
+    };
+    std::vector<Copy> copies;
+    std::vector<CascadeInputs> inputs(kernels.size());
+    std::vector<bool> blended(kernels.size(), false);
+    for (size_t k = 0; k < kernels.size(); k++)
+    {
+        const size_t nFloor = k == 0 ? 0 : *std::max_element(kernels[k - 1].Taps, kernels[k - 1].Taps + 8) + 1;
+        if (!FindCascadeInputs(t, program, kernels[k], nFloor, inputs[k]))
+            continue;
+
+        blended[k] = true;
+        copies.push_back({ inputs[k].nPositionAt, Dst(nTypeTemp, r.n, "xy"), inputs[k].nPosition });
+        copies.push_back({ inputs[k].nDepthAt, Dst(nTypeTemp, r.n, "z"), inputs[k].nDepth });
+        copies.push_back({ inputs[k].nWeightsAt, Dst(nTypeTemp, r.w, "xyz"), Temp(inputs[k].nWeights, "xyzw") });
+    }
+
     out.assign(t.begin(), t.begin() + 1);
     size_t nCursor = 1;
-    for (const auto& kernel : kernels)
+    auto CopyUpTo = [&](size_t nEnd)
     {
-        const size_t nWriterAt = program[kernel.nFirstWriter].nAt;
-        out.insert(out.end(), t.begin() + nCursor, t.begin() + nWriterAt);
+        for (size_t k = 0; k < program.size() && program[k].nAt < nEnd; k++)
+        {
+            if (program[k].nAt < nCursor)
+                continue;
+            for (const auto& copy : copies)
+            {
+                if (copy.nInstruction == k)
+                {
+                    out.insert(out.end(), t.begin() + nCursor, t.begin() + program[k].nAt);
+                    Emit(out, nOpMov, { copy.nDst, copy.nSrc });
+                    nCursor = program[k].nAt;
+                }
+            }
+        }
+        out.insert(out.end(), t.begin() + nCursor, t.begin() + nEnd);
+        nCursor = nEnd;
+    };
+
+    for (size_t k = 0; k < kernels.size(); k++)
+    {
+        const auto& kernel = kernels[k];
+        CopyUpTo(program[kernel.nFirstWriter].nAt);
         Emit(out, nOpMov, { Dst(nTypeTemp, r.b, "xyzw"), Temp(kernel.nBase, "xyzw") });
-        nCursor = nWriterAt;
+        if (blended[k])
+            EmitCascadeBlend(out, inputs[k], r);
 
         size_t Order[8];
         std::copy(kernel.Taps, kernel.Taps + 8, Order);
@@ -1326,8 +1603,8 @@ static bool RewriteKernel(const DWORD* pCode, Tokens& out)
         for (size_t tap : Order)
         {
             const auto& in = program[tap];
-            out.insert(out.end(), t.begin() + nCursor, t.begin() + in.nAt);
-            EmitTap(out, t, in, r);
+            CopyUpTo(in.nAt);
+            EmitTap(out, t, in, blended[k], r);
             nCursor = in.nAt + 1 + in.nParams;
         }
     }
@@ -1380,7 +1657,7 @@ static void UpdateConstants(IDirect3DDevice9* pDevice)
     const auto fCascade = static_cast<float>(JackalFixSunCascadeSize());
     const bool bSharp = nShadowFiltering.load(std::memory_order_relaxed) == nFilterSharp;
 
-    float Constants[3][4]{ { bSharp ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f } };
+    float Constants[4][4]{ { 1.0f, 3.0f, -2.0f / fBlendBand, 0.0f }, { bSharp ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f } };
     if (fCascade > 0.0f)
     {
         const float k = (std::max)(fCascade / fStockCascade, 1.0f);
@@ -1390,10 +1667,10 @@ static void UpdateConstants(IDirect3DDevice9* pDevice)
 
         const float Corner[4]{ fSpreadX, -fSpreadY, 0.25f, 0.0f };
         const float Spread[4]{ fSpreadX, fSpreadY, k, 1.0f };
-        std::memcpy(Constants[1], Corner, sizeof(Corner));
-        std::memcpy(Constants[2], Spread, sizeof(Spread));
+        std::memcpy(Constants[2], Corner, sizeof(Corner));
+        std::memcpy(Constants[3], Spread, sizeof(Spread));
     }
-    pDevice->SetPixelShaderConstantF(nModeConst, &Constants[0][0], 3);
+    pDevice->SetPixelShaderConstantF(nBlendConst, &Constants[0][0], 4);
 }
 
 }
