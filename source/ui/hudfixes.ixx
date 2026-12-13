@@ -164,10 +164,9 @@ static constexpr float fCornerMaxY = 60.0f;
 // 0x1032D910. No arguments, result in EAX.
 using GetDisplayDescriptor_t = uint8_t* (__cdecl*)();
 
-// 0x105355B0. __stdcall, MSVC8 std::string by pointer, returns the magma::Package or null.
-using GetPackageForPath_t = void* (__stdcall*)(void*);
-
 static GetDisplayDescriptor_t GetDisplayDescriptor = nullptr;
+
+// 0x105355B0. __stdcall, MSVC8 std::string by pointer, returns the magma::Package or null.
 static SafetyHookInline GetPackageForPathHook{};
 
 // Only the gameplay HUD is named: the edge offsets are measured against its authored layout. The
