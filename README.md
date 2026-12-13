@@ -103,6 +103,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - Fixed an issue where NPCs would bounce at high FPS without disabling rigid characters.
 - Fixed an issue where sound effects stuttered or went silent at high FPS.
 - Fixed an issue where the diamond counter rolled up faster at high FPS.
+- Fixed an issue where ragdolls moved at 30 FPS and looked jittery at high FPS, ragdolls are now interpolated so they move smoothly while keeping the original physics.
 - Fixed an issue where character's hair, glasses and water rendered over certain smoke, dust and other 2D effects.
 - Fixed an issue where road textures would break when increasing the LodScale config.
 - Fixed an issue where foliage flickered in and out of existence at higher geometry draw distances.
