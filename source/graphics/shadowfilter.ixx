@@ -507,8 +507,6 @@ static constexpr size_t nCreatePixelShaderSlot = 82;
 
 static SafetyHookMid DeviceCreatedHook{};
 static SafetyHookInline CreatePixelShaderHook{};
-static std::atomic<bool> bLoggedFirst{ false };
-static std::atomic<bool> bLoggedFailure{ false };
 
 static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const void* pCode, SIZE_T nSize,
                                                   ID3D10PixelShader** ppShader)
@@ -518,14 +516,7 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
     {
         const auto hr = CreatePixelShaderHook.stdcall<HRESULT>(pDevice, vPatched.data(), vPatched.size(), ppShader);
         if (SUCCEEDED(hr))
-        {
-            if (!bLoggedFirst.exchange(true))
-                LogInfo("Shadow filter: sun shadow receivers rewritten");
             return hr;
-        }
-        if (!bLoggedFailure.exchange(true))
-            LogWarn("Shadow filter: rewritten receiver refused (0x{:08X}), stock shader kept",
-                    static_cast<uint32_t>(hr));
     }
     return CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pCode, nSize, ppShader);
 }
@@ -956,8 +947,6 @@ static constexpr float fCascadesWide = 3.0f;
 
 static SafetyHookMid DeviceCreatedHook{};
 static SafetyHookInline CreatePixelShaderHook{};
-static std::atomic<bool> bLoggedFirst{ false };
-static std::atomic<bool> bLoggedFailure{ false };
 
 static HRESULT STDMETHODCALLTYPE CreatePixelShader(IDirect3DDevice9* pDevice, const DWORD* pCode,
                                                   IDirect3DPixelShader9** ppShader)
@@ -968,14 +957,7 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(IDirect3DDevice9* pDevice, co
         const auto* pPatched = reinterpret_cast<const DWORD*>(patched.data());
         const auto hr = CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pPatched, ppShader);
         if (SUCCEEDED(hr))
-        {
-            if (!bLoggedFirst.exchange(true))
-                LogInfo("Shadow filter: D3D9 sun shadow receivers rewritten");
             return hr;
-        }
-        if (!bLoggedFailure.exchange(true))
-            LogWarn("Shadow filter: rewritten D3D9 receiver refused (0x{:08X}), stock shader kept",
-                    static_cast<uint32_t>(hr));
     }
     return CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pCode, ppShader);
 }

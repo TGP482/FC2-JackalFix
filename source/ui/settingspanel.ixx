@@ -43,7 +43,6 @@ static constexpr ImVec4 Border{ 0.80f, 0.42f, 0.12f, 0.85f };
 static constexpr ImVec4 Text{ 0.92f, 0.90f, 0.86f, 1.0f };
 static constexpr ImVec4 Highlight{ 0.34f, 0.16f, 0.05f, 1.0f };
 static constexpr ImVec4 Heading{ 0.90f, 0.50f, 0.16f, 1.0f };
-static constexpr ImVec4 Dim{ 0.62f, 0.58f, 0.52f, 1.0f };
 static constexpr ImVec4 Frame{ 0.13f, 0.11f, 0.09f, 1.0f };
 static constexpr ImVec4 FrameHovered{ 0.21f, 0.15f, 0.10f, 1.0f };
 static constexpr ImVec4 Button{ 0.18f, 0.12f, 0.07f, 1.0f };

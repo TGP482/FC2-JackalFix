@@ -31,7 +31,6 @@ static constexpr uint32_t nShadowSunShadowRange0 = 0x40;
 static constexpr uint32_t nShadowSunShadowRange1 = 0x44;
 static constexpr uint32_t nShadowSunShadowRange2 = 0x48;
 static constexpr uint32_t nShadowShadowMapSize = 0x4C;
-static constexpr uint32_t nShadowCascadedShadowMapSize = 0x50;
 static constexpr uint32_t nShadowLeavesShadowRatio = 0x60;
 
 // CRenderGeometryConfig, from <Geometry><quality>
@@ -621,7 +620,6 @@ static constexpr size_t nProfileScanBytes = 0x900;
 // Geometry config vtable and broadcast RVAs; both moved in the GOG build.
 static ptrdiff_t GeometryConfigVTableRva() { return ByBuild<ptrdiff_t>(0xE460AC, 0xDBDE38); }
 static ptrdiff_t RenderSettingsChangedRva() { return ByBuild<ptrdiff_t>(0x3F8AB0, 0x3EAC70); }
-static constexpr ptrdiff_t nExpectedGeometryOffset = 0x660;
 
 static void* pEmbeddedIn = nullptr;
 

@@ -501,9 +501,8 @@ private:
     }
 } CustomBinds;
 
-// CPawnInputListener::Update at the second pawn fetch, clear of debug.ixx's hook at +0x16 and
-// checkpointrespawn's at +0x0F. Reached on every frame the first fetch found a pawn, and ECX is
-// that pawn, loaded three bytes earlier:
+// CPawnInputListener::Update at the second pawn fetch, clear of debug.ixx's hook at +0x16.
+// Reached on every frame the first fetch found a pawn, and ECX is that pawn, loaded three bytes earlier:
 //
 //     10144AD8  MOV  ECX,[ESI+0x20]
 //     10144ADB  CALL 1007E1B0      <- hook

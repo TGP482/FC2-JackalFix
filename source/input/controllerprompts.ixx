@@ -1772,23 +1772,6 @@ static uint8_t** DeviceSlot(uint8_t* pScreen, ptrdiff_t nSlot)
         pScreen + nScreenDeviceBase + nMenuPadDevice * nScreenDeviceStride + nSlot);
 }
 
-// The stack grows upwards, so the last slot is what the player is looking at.
-static uint8_t* TopScreen()
-{
-    auto pManager = ScreenManager();
-    if (!pManager)
-        return nullptr;
-
-    auto pBegin = *reinterpret_cast<uint8_t**>(pManager + nScreenStackBegin);
-    auto pEnd = *reinterpret_cast<uint8_t**>(pManager + nScreenStackEnd);
-    if (!pBegin || !pEnd || pEnd <= pBegin)
-        return nullptr;
-
-    auto pTop = *reinterpret_cast<uint8_t**>(pEnd - nScreenStackStride);
-
-    return IsObject(pTop) ? pTop : nullptr;
-}
-
 // A box hangs its page on the top screen's layer, so neither the stack nor attach order tells its
 // prompts apart; its own CNavBarModule at box+0x104 does, prompt array off +0x0C.
 static constexpr ptrdiff_t nBoxNavBarModule = 0x104;
@@ -2005,9 +1988,6 @@ static constexpr std::array<MenuPadButton, 4> sMenuPadButtons =
 }};
 
 // A press that did nothing is retried on the next draw, up to a few.
-//
-// ponytail: a retry on a read-back rather than knowing what the widget wants going in; if the
-// pointer's enter is worth synthesising, this goes.
 static constexpr int nPressRetries = 4;
 
 static uint8_t* pPendingPrompt = nullptr;
