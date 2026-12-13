@@ -65,6 +65,19 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 
 ### Beyond Ultra
 - **Beyond Ultra Geometry** - Increases past the Ultra High geometry values: (0) default, (1) 2x, (2) 4x, (3) 6x, (4) max draw distance.
+<div align="center">
+  <table>
+    <tr>
+      <td width="50%"><img style="width:100%" src="https://github.com/user-attachments/assets/f235d786-f826-46a6-a2d2-6aa5cb4c88b1"></td>
+      <td width="50%"><img style="width:100%" src="https://github.com/user-attachments/assets/995a1abf-d978-4b69-8f9e-75e8b640b155"></td>
+    </tr>
+    <tr>
+      <td align="center">Default</td>
+      <td align="center">Max</td>
+    </tr>
+  </table>
+</div>
+
 - **Beyond Ultra Shadows** - Increases past the Ultra High shadow values: (0) default, (1) max draw distance.
 - **Beyond Ultra Shadow Resolution** - Increases the sun shadow resolution past Ultra High: 2048x2048 (Ultra High), 3072x3072 or 4096x4096.
 - **Beyond Ultra Terrain** - Increases past the Ultra High terrain values: (0) default, (1) 2x, (2) 4x, (3) max draw distance.
