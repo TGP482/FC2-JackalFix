@@ -24,6 +24,9 @@ static constexpr uint8_t nSprintFlag = 0x40;
 // Movement component forward axis.
 static constexpr uintptr_t nMoveForward = 0x08;
 
+// Set by lock_sprint, the keyboard's sprint signal; it keeps the sprint yaw modifier off.
+static constexpr uintptr_t nMoveSprintLock = 0x18;
+
 static bool bAimToggle = false;
 static bool bAimToggleController = false;
 static bool bSprintToggle = false;
@@ -214,6 +217,9 @@ public:
                     }
 
                     *pInputFlags |= nSprintFlag;
+
+                    // A held key resends lock_sprint every frame, which restores this after a run ends.
+                    *reinterpret_cast<uint8_t*>(regs.esi + nMoveSprintLock) = 1;
                 });
             }
         };
