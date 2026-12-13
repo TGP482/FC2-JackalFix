@@ -734,6 +734,50 @@ static void LogPixelConstants(ID3D10Device* pDevice)
     SafeRelease(pBuffer);
 }
 
+// NewLightingDataProvider's cascade registers 14 to 24, from whichever of the first three slots holds it.
+static void LogCascadeConstants(ID3D10Device* pDevice)
+{
+    static constexpr UINT nLightingSize = 400;
+    static constexpr UINT nFirst = 14 * 16;
+    static constexpr UINT nBytes = 11 * 16;
+
+    ID3D10Buffer* pBuffers[3]{};
+    pDevice->PSGetConstantBuffers(0, 3, pBuffers);
+    for (UINT nSlot = 0; nSlot < 3; nSlot++)
+    {
+        D3D10_BUFFER_DESC lighting{};
+        if (pBuffers[nSlot])
+            pBuffers[nSlot]->GetDesc(&lighting);
+        if (lighting.ByteWidth != nLightingSize)
+            continue;
+
+        D3D10_BUFFER_DESC desc{};
+        desc.ByteWidth = nBytes;
+        desc.Usage = D3D10_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+
+        ID3D10Buffer* pStaging = nullptr;
+        if (SUCCEEDED(pDevice->CreateBuffer(&desc, nullptr, &pStaging)))
+        {
+            D3D10_BOX box{ nFirst, 0, 0, nFirst + nBytes, 1, 1 };
+            pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pBuffers[nSlot], 0, &box);
+            float* pValues = nullptr;
+            if (SUCCEEDED(pStaging->Map(D3D10_MAP_READ, 0, reinterpret_cast<void**>(&pValues))))
+            {
+                fprintf(pLog, " cascades%u", nSlot);
+                for (UINT i = 0; i < nBytes / 4; i++)
+                    fprintf(pLog, " %g", pValues[i]);
+                pStaging->Unmap();
+            }
+        }
+        SafeRelease(pStaging);
+        break;
+    }
+
+    for (auto*& pBuffer : pBuffers)
+        SafeRelease(pBuffer);
+}
+
 static void LogOutputStates(ID3D10Device* pDevice, ID3D10Resource* pTarget)
 {
     ID3D10BlendState* pBlend = nullptr;
@@ -807,6 +851,7 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     }
     LogOutputStates(pDevice, pTarget);
     LogPixelConstants(pDevice);
+    LogCascadeConstants(pDevice);
     fputc('\n', pLog);
 
     SafeRelease(pTarget);

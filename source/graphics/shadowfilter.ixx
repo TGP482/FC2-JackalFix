@@ -20,14 +20,18 @@ import shadowresolution;
 // The sun shadow receivers filter with eight compare taps at fixed texel offsets, so the penumbra shrinks past
 // the 2048 cascade. Receivers are rewritten on creation: the taps keep their 2048 spacing and each spreads over
 // four samples. Shadow Filtering's sharp setting samples the kernel centre alone.
+// The stock receivers also switch cascades at a hard edge, so the outer band of each cascade fades into the next.
 
 using Tokens = std::vector<uint32_t>;
 
 // SM4 opcodes.
+static constexpr uint32_t nOpAdd = 0;
+static constexpr uint32_t nOpAnd = 1;
 static constexpr uint32_t nOpDiv = 14;
 static constexpr uint32_t nOpDp4 = 17;
 static constexpr uint32_t nOpElse = 18;
 static constexpr uint32_t nOpEndIf = 21;
+static constexpr uint32_t nOpGe = 29;
 static constexpr uint32_t nOpIf = 31;
 static constexpr uint32_t nOpLt = 49;
 static constexpr uint32_t nOpMad = 50;
@@ -35,7 +39,9 @@ static constexpr uint32_t nOpMin = 51;
 static constexpr uint32_t nOpMax = 52;
 static constexpr uint32_t nOpCustomData = 53;
 static constexpr uint32_t nOpMov = 54;
+static constexpr uint32_t nOpMovc = 55;
 static constexpr uint32_t nOpMul = 56;
+static constexpr uint32_t nOpOr = 60;
 static constexpr uint32_t nOpResInfo = 61;
 static constexpr uint32_t nOpSampleCmpLevelZero = 71;
 static constexpr uint32_t nOpSqrt = 75;
@@ -44,6 +50,7 @@ static constexpr uint32_t nOpDclTemps = 104;
 
 // Opcode token: opcode in bits 0..10, length in 24..30.
 static constexpr uint32_t nOpcodeMask = 0x7FF;
+static constexpr uint32_t nSaturate = 1u << 13;
 static constexpr uint32_t nIfNonZero = 1u << 18;
 static constexpr uint32_t nExtended = 0x80000000;
 
@@ -51,10 +58,16 @@ static constexpr uint32_t nExtended = 0x80000000;
 static constexpr uint32_t nExtendedTypeMask = 0x3F;
 static constexpr uint32_t nExtendedSampleControls = 1;
 
+// Operand modifier extended token: modifier from bit 6.
+static constexpr uint32_t nExtendedModifier = 1;
+static constexpr uint32_t nModifierNegate = 1;
+static constexpr uint32_t nModifierAbsolute = 2;
+
 // Operand token fields.
 static constexpr uint32_t nOneComponent = 1;
 static constexpr uint32_t nFourComponents = 2;
 static constexpr uint32_t nSwizzleMode = 1u << 2;
+static constexpr uint32_t nSelectMode = 2u << 2;
 static constexpr uint32_t nTypeTemp = 0;
 static constexpr uint32_t nTypeImmediate = 4;
 static constexpr uint32_t nTypeResource = 7;
@@ -64,6 +77,28 @@ static constexpr uint32_t nTwoIndices = 2u << 20;
 
 // The slot the receivers read the filter mode from, past the engine's own.
 static constexpr uint32_t nFilterSlot = 13;
+
+// NewLightingDataProvider registers. Slice scale and offset: uv scale in xy, offset in zw, one per cascade.
+static constexpr char szLightingBuffer[] = "NewLightingDataProvider";
+static constexpr uint32_t nSliceScaleOffsets = 14;
+static constexpr uint32_t nCascadeRanges = 17; // outer edge of cascade i in component i + 1
+static constexpr uint32_t nCascadeScale = 18;  // xy on the positive side, zw on the negative
+static constexpr uint32_t nSliceDepthScales = 22;
+static constexpr uint32_t nSliceDepthOffsets = 23;
+static constexpr uint32_t nCascadeDepthRanges = 24; // first cascade's near and far, then the second's
+static constexpr uint32_t nLightingRegisters = 25;
+
+// The outer fifth of a cascade, by box and by depth range, fades into the next.
+static constexpr float fBlendBand = 0.2f;
+
+// RDEF chunk: resource bindings of 32 bytes, name offset first, type at +4, bind slot at +20.
+static constexpr size_t nRdefResourceCount = 8;
+static constexpr size_t nRdefResourceTable = 12;
+static constexpr size_t nRdefBindingSize = 32;
+static constexpr size_t nRdefBindingType = 4;
+static constexpr size_t nRdefBindingSlot = 20;
+static constexpr uint32_t nBindingConstantBuffer = 0;
+static constexpr uint32_t nNoSlot = 0xFFFFFFFF;
 
 // DXBC container header.
 static constexpr size_t nChecksumOffset = 4;
@@ -216,10 +251,39 @@ static Tokens Resource(uint32_t nSlot, const char* szSwizzle)
     return { nFourComponents | nSwizzleMode | (Swizzle(szSwizzle) << 4) | (nTypeResource << 12) | nOneIndex, nSlot };
 }
 
+// One lane of a temp, the form a compare reference takes.
+static Tokens Component(uint32_t nTemp, char cLane)
+{
+    const auto nLane = static_cast<uint32_t>(std::strchr("xyzw", cLane) - "xyzw");
+    return { nFourComponents | nSelectMode | (nLane << 4) | (nTypeTemp << 12) | nOneIndex, nTemp };
+}
+
+static Tokens ConstantBuffer(uint32_t nSlot, uint32_t nRegister, const char* szSwizzle)
+{
+    return { nFourComponents | nSwizzleMode | (Swizzle(szSwizzle) << 4) | (nTypeConstantBuffer << 12) | nTwoIndices,
+             nSlot, nRegister };
+}
+
 static Tokens FilterMode()
 {
-    return { nFourComponents | nSwizzleMode | (Swizzle("xxxx") << 4) | (nTypeConstantBuffer << 12) | nTwoIndices,
-             nFilterSlot, 0 };
+    return ConstantBuffer(nFilterSlot, 0, "xxxx");
+}
+
+static Tokens Modified(Tokens operand, uint32_t nModifier)
+{
+    operand[0] |= nExtended;
+    operand.insert(operand.begin() + 1, nExtendedModifier | (nModifier << 6));
+    return operand;
+}
+
+static Tokens Negate(Tokens operand)
+{
+    return Modified(std::move(operand), nModifierNegate);
+}
+
+static Tokens Absolute(Tokens operand)
+{
+    return Modified(std::move(operand), nModifierAbsolute);
 }
 
 static uint32_t Bits(float f)
@@ -322,15 +386,33 @@ static bool IsKernelOffset(uint32_t nExtendedToken, TexelOffset& offset)
     return false;
 }
 
-// a: 2048 tap step in xy, then the sub sample spread in zw. b: tap centre in xy, sample in zw. c: samples.
-static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_t c)
+// Scratch temps past the shader's own. a: 2048 tap step in xy, then the sub sample spread in zw. b: tap centre
+// in xy, sample in zw. c: samples. blend: weight of the next cascade, then one minus it. next: its uv and depth.
+// Also the cascade constants' slot.
+struct Scratch
 {
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+    uint32_t blend;
+    uint32_t next;
+    uint32_t nLightingSlot;
+};
+
+static constexpr uint32_t nScratchTemps = 5;
+
+// One tap of the kernel at coord and ref, left in c.x.
+static void EmitKernel(Tokens& out, const Tap& tap, const Tokens& coord, const Tokens& ref, const Scratch& r)
+{
+    const uint32_t a = r.a;
+    const uint32_t b = r.b;
+    const uint32_t c = r.c;
     const auto shadow = Resource(tap.nResource, "xxxx");
 
     // Sharp: the kernel centre, which is the tap's own coordinate without its offset.
     Emit(out, nOpLt, { Dst(b, "w"), Literal(0.5f), FilterMode() });
     Emit(out, nOpIf | nIfNonZero, { Src(b, "wwww") });
-    Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), tap.coord, shadow, tap.sampler, tap.ref });
+    Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), coord, shadow, tap.sampler, ref });
     Emit(out, nOpElse, {});
 
     // Cascade size from the atlas: a row of three or the 2x2 grid, so min(height, width / 2).
@@ -350,7 +432,7 @@ static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_
 
     const auto fx = static_cast<float>(tap.offset.x);
     const auto fy = static_cast<float>(tap.offset.y);
-    Emit(out, nOpMad, { Dst(b, "xy"), Literal(fx, fy, 0.0f, 0.0f), Src(a, "xyxx"), tap.coord });
+    Emit(out, nOpMad, { Dst(b, "xy"), Literal(fx, fy, 0.0f, 0.0f), Src(a, "xyxx"), coord });
 
     Emit(out, nOpLt, { Dst(b, "z"), Literal(0.0f), Src(a, "wwww") });
     Emit(out, nOpIf | nIfNonZero, { Src(b, "zzzz") });
@@ -362,16 +444,97 @@ static void EmitTap(Tokens& out, const Tap& tap, uint32_t a, uint32_t b, uint32_
         const auto sx = static_cast<float>(Corners[i].x);
         const auto sy = static_cast<float>(Corners[i].y);
         Emit(out, nOpMad, { Dst(b, "zw"), Src(a, "xxzw"), Literal(0.0f, 0.0f, sx, sy), Src(b, "xxxy") });
-        Emit(out, nOpSampleCmpLevelZero, { Dst(c, Lanes[i]), Src(b, "zwzz"), shadow, tap.sampler, tap.ref });
+        Emit(out, nOpSampleCmpLevelZero, { Dst(c, Lanes[i]), Src(b, "zwzz"), shadow, tap.sampler, ref });
     }
     Emit(out, nOpDp4, { Dst(c, "x"), Src(c, "xyzw"), Literal(0.25f) });
 
     Emit(out, nOpElse, {});
-    Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), Src(b, "xyxx"), shadow, tap.sampler, tap.ref });
+    Emit(out, nOpSampleCmpLevelZero, { Dst(c, "x"), Src(b, "xyxx"), shadow, tap.sampler, ref });
     Emit(out, nOpEndIf, {});
     Emit(out, nOpEndIf, {});
+}
 
-    Emit(out, nOpMov, { tap.dst, Src(c, "xxxx") });
+// Once per kernel, from the light space position (next.xy) and depth (next.z) the receiver's own uv and depth came
+// from. Selects the cascade the way the receiver does, then weighs how close the pixel sits to that cascade's edge
+// and builds the next cascade's uv and depth with the receiver's formula. Slices 0 and 1 are stored relative to
+// slice 2, which the receiver always adds.
+static void EmitCascadeBlend(Tokens& out, const Scratch& r)
+{
+    const uint32_t a = r.a;
+    const uint32_t b = r.b;
+    const uint32_t c = r.c;
+    const uint32_t blend = r.blend;
+    const uint32_t next = r.next;
+    const uint32_t nSlot = r.nLightingSlot;
+    auto Lighting = [nSlot](uint32_t nRegister, const char* szSwizzle)
+    {
+        return ConstantBuffer(nSlot, nRegister, szSwizzle);
+    };
+
+    // Distance in the cascade box, then which boxes hold it.
+    Emit(out, nOpGe, { Dst(a, "xy"), Src(next, "xyxx"), Literal(0.0f) });
+    Emit(out, nOpMovc, { Dst(a, "xy"), Src(a, "xyxx"), Lighting(nCascadeScale, "xyxx"), Lighting(nCascadeScale, "zwzz") });
+    Emit(out, nOpMul, { Dst(a, "xy"), Src(a, "xyxx"), Src(next, "xyxx") });
+    Emit(out, nOpMax, { Dst(a, "x"), Absolute(Src(a, "xxxx")), Absolute(Src(a, "yyyy")) });
+    Emit(out, nOpGe, { Dst(b, "xyz"), Lighting(nCascadeRanges, "yzwy"), Src(a, "xxxx") });
+
+    // Depth inside the first or second cascade's range, then c.x first cascade, c.y second, c.z either.
+    Emit(out, nOpLt, { Dst(c, "xz"), Lighting(nCascadeDepthRanges, "xxzz"), Src(next, "zzzz") });
+    Emit(out, nOpGe, { Dst(c, "yw"), Lighting(nCascadeDepthRanges, "yyww"), Src(next, "zzzz") });
+    Emit(out, nOpAnd, { Dst(c, "xy"), Src(c, "xzxx"), Src(c, "ywyy") });
+    Emit(out, nOpAnd, { Dst(c, "xy"), Src(c, "xyxx"), Src(b, "xyxx") });
+    Emit(out, nOpOr, { Dst(c, "z"), Src(c, "xxxx"), Src(c, "yyyy") });
+
+    // How far toward the box edge, over the box.
+    Emit(out, nOpMovc, { Dst(a, "y"), Src(c, "xxxx"), Lighting(nCascadeRanges, "yyyy"), Lighting(nCascadeRanges, "zzzz") });
+    Emit(out, nOpDiv, { Dst(a, "x"), Src(a, "xxxx"), Src(a, "yyyy") });
+
+    // How far toward either end of the depth range, the same way.
+    const auto firstRange = Lighting(nCascadeDepthRanges, "xxyy");
+    const auto secondRange = Lighting(nCascadeDepthRanges, "zzww");
+    Emit(out, nOpMovc, { Dst(a, "yz"), Src(c, "xxxx"), firstRange, secondRange });
+    Emit(out, nOpAdd, { Dst(a, "z"), Src(a, "zzzz"), Negate(Src(a, "yyyy")) });
+    Emit(out, nOpAdd, { Dst(a, "w"), Src(next, "zzzz"), Negate(Src(a, "yyyy")) });
+    Emit(out, nOpDiv, { Dst(a, "w"), Src(a, "wwww"), Src(a, "zzzz") });
+    Emit(out, nOpAdd, { Dst(a, "y"), Negate(Src(a, "wwww")), Literal(1.0f) });
+    Emit(out, nOpMin, { Dst(a, "w"), Src(a, "wwww"), Src(a, "yyyy") });
+    Emit(out, nOpMad, { Dst(a, "w"), Src(a, "wwww"), Literal(-2.0f), Literal(1.0f) });
+    Emit(out, nOpMax, { Dst(a, "x"), Src(a, "xxxx"), Src(a, "wwww") });
+
+    const auto bandScale = Literal(1.0f / fBlendBand);
+    const auto bandOffset = Literal(1.0f - 1.0f / fBlendBand);
+    Emit(out, nOpMad | nSaturate, { Dst(blend, "x"), Src(a, "xxxx"), bandScale, bandOffset });
+    Emit(out, nOpAnd, { Dst(blend, "x"), Src(blend, "xxxx"), Src(c, "zzzz") });
+    Emit(out, nOpAdd, { Dst(blend, "y"), Negate(Src(blend, "xxxx")), Literal(1.0f) });
+
+    // Next cascade's weights: the second slice when in the first, slice 2 whenever its box holds the pixel.
+    Emit(out, nOpAnd, { Dst(a, "y"), Src(c, "xxxx"), Literal(1.0f) });
+    Emit(out, nOpAnd, { Dst(a, "z"), Src(b, "zzzz"), Literal(1.0f) });
+    Emit(out, nOpMul, { Dst(c, "xyzw"), Src(a, "zzzz"), Lighting(nSliceScaleOffsets + 2, "xyzw") });
+    Emit(out, nOpMad, { Dst(c, "xyzw"), Src(a, "yyyy"), Lighting(nSliceScaleOffsets + 1, "xyzw"), Src(c, "xyzw") });
+    Emit(out, nOpMad, { Dst(next, "xy"), Src(c, "xyxx"), Src(next, "xyxx"), Src(c, "zwzz") });
+
+    Emit(out, nOpMul, { Dst(a, "w"), Src(a, "zzzz"), Lighting(nSliceDepthScales, "zzzz") });
+    Emit(out, nOpMad, { Dst(a, "w"), Src(a, "yyyy"), Lighting(nSliceDepthScales, "yyyy"), Src(a, "wwww") });
+    Emit(out, nOpMul, { Dst(a, "x"), Src(a, "zzzz"), Lighting(nSliceDepthOffsets, "zzzz") });
+    Emit(out, nOpMad, { Dst(a, "x"), Src(a, "yyyy"), Lighting(nSliceDepthOffsets, "yyyy"), Src(a, "xxxx") });
+    Emit(out, nOpMad | nSaturate, { Dst(next, "z"), Src(next, "zzzz"), Src(a, "wwww"), Src(a, "xxxx") });
+}
+
+// The kernel tap, faded into the next cascade inside the band.
+static void EmitTap(Tokens& out, const Tap& tap, bool bBlend, const Scratch& r)
+{
+    EmitKernel(out, tap, tap.coord, tap.ref, r);
+    if (bBlend)
+    {
+        Emit(out, nOpLt, { Dst(r.b, "w"), Literal(0.0f), Src(r.blend, "xxxx") });
+        Emit(out, nOpIf | nIfNonZero, { Src(r.b, "wwww") });
+        Emit(out, nOpMul, { Dst(r.blend, "w"), Src(r.c, "xxxx"), Src(r.blend, "yyyy") });
+        EmitKernel(out, tap, Src(r.next, "xyxx"), Component(r.next, 'z'), r);
+        Emit(out, nOpMad, { Dst(r.c, "x"), Src(r.c, "xxxx"), Src(r.blend, "xxxx"), Src(r.blend, "wwww") });
+        Emit(out, nOpEndIf, {});
+    }
+    Emit(out, nOpMov, { tap.dst, Src(r.c, "xxxx") });
 }
 
 static uint32_t Read32(const std::vector<uint8_t>& v, size_t nOffset)
@@ -386,13 +549,15 @@ static void Write32(std::vector<uint8_t>& v, size_t nOffset, uint32_t n)
     std::memcpy(v.data() + nOffset, &n, sizeof(n));
 }
 
-// Rewrites the shader program's kernel taps. False leaves the shader as the game made it.
-static bool RewriteProgram(const Tokens& t, Tokens& out)
+struct Instruction
 {
-    size_t nTempsAt = 0;
-    size_t nTaps = 0;
-    out.assign(t.begin(), t.begin() + 2);
+    size_t nAt;
+    size_t nLength;
+    uint32_t nOpcode;
+};
 
+static bool ParseProgram(const Tokens& t, std::vector<Instruction>& program)
+{
     for (size_t i = 2; i < t.size();)
     {
         const uint32_t nOpcode = t[i] & nOpcodeMask;
@@ -402,43 +567,265 @@ static bool RewriteProgram(const Tokens& t, Tokens& out)
         if (nLength == 0 || i + nLength > t.size())
             return false;
 
-        if (nOpcode == nOpDclConstantBuffer && i + 2 < t.size() && t[i + 2] == nFilterSlot)
+        program.push_back({ i, nLength, nOpcode });
+        i += nLength;
+    }
+    return true;
+}
+
+static bool IsKernelTap(const Tokens& t, const Instruction& in, TexelOffset& offset)
+{
+    return in.nOpcode == nOpSampleCmpLevelZero && (t[in.nAt] & nExtended) && IsKernelOffset(t[in.nAt + 1], offset);
+}
+
+// break, breakc, call, callc, case, continue, continuec, default, else, endif, endloop, endswitch, if, loop, ret,
+// retc, switch.
+static bool IsFlowControl(uint32_t nOpcode)
+{
+    switch (nOpcode)
+    {
+    case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 10: case 18: case 21: case 22: case 23: case 31:
+    case 48: case 62: case 63: case 76:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Component a source operand reads for lane n.
+static uint32_t Lane(const Tokens& operand, uint32_t n)
+{
+    const uint32_t nMode = (operand[0] >> 2) & 3;
+    if (nMode == nSwizzleMode >> 2)
+        return (operand[0] >> (4 + n * 2)) & 3;
+    if (nMode == nSelectMode >> 2)
+        return (operand[0] >> 4) & 3;
+    return n;
+}
+
+static Tokens Reswizzled(Tokens operand, uint32_t x, uint32_t y)
+{
+    const uint32_t nSwizzle = x | (y << 2) | (y << 4) | (y << 6);
+    operand[0] = (operand[0] & ~0xFFCu) | nSwizzleMode | (nSwizzle << 4);
+    return operand;
+}
+
+static bool IsTemp(const Tokens& operand)
+{
+    return ((operand[0] >> 12) & 0xFF) == nTypeTemp && (operand[0] & 3) == nFourComponents;
+}
+
+static uint32_t TempIndex(const Tokens& operand)
+{
+    return operand[(operand[0] & nExtended) ? 2 : 1];
+}
+
+// The operands of one instruction, past its opcode tokens. Empty when one uses relative indexing.
+static std::vector<Tokens> Operands(const Tokens& t, const Instruction& in)
+{
+    size_t p = in.nAt + 1;
+    if (t[in.nAt] & nExtended)
+    {
+        while (t[p] & nExtended)
+            p++;
+        p++;
+    }
+
+    std::vector<Tokens> operands;
+    while (p < in.nAt + in.nLength)
+    {
+        const size_t nLength = OperandLength(t, p);
+        if (nLength == 0)
+            return {};
+        operands.emplace_back(t.begin() + p, t.begin() + p + nLength);
+        p += nLength;
+    }
+    return operands;
+}
+
+// The mad that last wrote the lanes of a temp, with nothing branching between. -1 when there is none.
+static ptrdiff_t FindWriter(const Tokens& t, const std::vector<Instruction>& program, size_t nTap, size_t nFloor,
+                            const Tokens& operand, uint32_t nLanes)
+{
+    if (!IsTemp(operand))
+        return -1;
+
+    for (size_t k = nTap; k-- > nFloor;)
+    {
+        const auto& in = program[k];
+        if (IsFlowControl(in.nOpcode) || in.nOpcode >= nOpDclConstantBuffer)
+            return -1;
+
+        const auto operands = Operands(t, in);
+        if (operands.empty())
+            continue;
+
+        const auto& dst = operands[0];
+        const bool bMaskMode = ((dst[0] >> 2) & 3) == 0;
+        if (!IsTemp(dst) || !bMaskMode || TempIndex(dst) != TempIndex(operand))
+            continue;
+
+        const uint32_t nMask = (dst[0] >> 4) & 0xF;
+        if ((nMask & nLanes) == 0)
+            continue;
+
+        const bool bWhole = (nMask & nLanes) == nLanes;
+        return bWhole && in.nOpcode == nOpMad && operands.size() == 4 ? static_cast<ptrdiff_t>(k) : -1;
+    }
+    return -1;
+}
+
+// A source copied into the scratch just ahead of the instruction that reads it.
+struct ScratchCopy
+{
+    size_t nInstruction;
+    Tokens dst;
+    Tokens src;
+};
+
+// Each sun kernel's uv comes from mad(scale, position, offset) and its depth from mad(depth, scale, offset).
+// The light space position and depth are copied out there, before the uv overwrites them.
+static bool FindCascadeInputs(const Tokens& t, const std::vector<Instruction>& program, size_t nFirstTap,
+                              size_t nFloor, uint32_t next, std::vector<ScratchCopy>& copies)
+{
+    Tap tap;
+    if (!ReadTap(t, program[nFirstTap].nAt, tap))
+        return false;
+
+    const uint32_t u = Lane(tap.coord, 0);
+    const uint32_t v = Lane(tap.coord, 1);
+    const uint32_t d = Lane(tap.ref, 0);
+    const auto nUv = FindWriter(t, program, nFirstTap, nFloor, tap.coord, (1u << u) | (1u << v));
+    const auto nDepth = FindWriter(t, program, nFirstTap, nFloor, tap.ref, 1u << d);
+    if (nUv < 0 || nDepth < 0)
+        return false;
+
+    const auto position = Operands(t, program[nUv])[2];
+    const auto depth = Operands(t, program[nDepth])[1];
+    if ((position[0] & 3) != nFourComponents || (depth[0] & 3) != nFourComponents)
+        return false;
+
+    const auto x = Lane(position, u);
+    const auto y = Lane(position, v);
+    const auto z = Lane(depth, d);
+    copies.push_back({ static_cast<size_t>(nUv), Dst(next, "xy"), Reswizzled(position, x, y) });
+    copies.push_back({ static_cast<size_t>(nDepth), Dst(next, "z"), Reswizzled(depth, z, z) });
+    return true;
+}
+
+// Rewrites the shader program's kernel taps. False leaves the shader as the game made it.
+static bool RewriteProgram(const Tokens& t, uint32_t nLightingSlot, Tokens& out)
+{
+    std::vector<Instruction> program;
+    if (!ParseProgram(t, program))
+        return false;
+
+    size_t nTemps = 0;
+    bool bCascades = false;
+    std::vector<size_t> taps;
+    for (size_t k = 0; k < program.size(); k++)
+    {
+        const auto& in = program[k];
+        TexelOffset offset;
+        if (in.nOpcode == nOpDclConstantBuffer && t[in.nAt + 2] == nFilterSlot)
             return false;
 
+        // Sun receivers declare the lighting buffer up to the cascade registers; spot receivers stop short.
+        if (in.nOpcode == nOpDclConstantBuffer && in.nLength > 3 && t[in.nAt + 2] == nLightingSlot)
+            bCascades = t[in.nAt + 3] >= nLightingRegisters;
+        if (in.nOpcode == nOpDclTemps)
+            nTemps = t[in.nAt + 1];
+        if (nTemps != 0 && IsKernelTap(t, in, offset))
+            taps.push_back(k);
+    }
+    if (taps.empty())
+        return false;
+
+    const uint32_t nFree = static_cast<uint32_t>(nTemps);
+    const Scratch r{ nFree, nFree + 1, nFree + 2, nFree + 3, nFree + 4, nLightingSlot };
+
+    // Kernels whose position and depth were found fade into the next cascade; tap k of the list belongs to
+    // kernel k / 8.
+    const size_t nKernelTaps = std::size(StockKernel);
+    std::vector<ScratchCopy> copies;
+    std::vector<bool> blended(taps.size() / nKernelTaps + 1, false);
+    for (size_t g = 0; bCascades && g + nKernelTaps <= taps.size(); g += nKernelTaps)
+    {
+        const size_t nFloor = g == 0 ? 0 : taps[g - 1] + 1;
+        blended[g / nKernelTaps] = FindCascadeInputs(t, program, taps[g], nFloor, r.next, copies);
+    }
+
+    out.assign(t.begin(), t.begin() + 2);
+    size_t nTap = 0;
+    for (size_t k = 0; k < program.size(); k++)
+    {
+        const auto& in = program[k];
+        for (const auto& copy : copies)
+        {
+            if (copy.nInstruction == k)
+                Emit(out, nOpMov, { copy.dst, copy.src });
+        }
+
         // The filter mode buffer is declared with the others, ahead of the temps.
-        if (nOpcode == nOpDclTemps)
+        if (in.nOpcode == nOpDclTemps)
         {
             const uint32_t nOperand = nFourComponents | nSwizzleMode | (Swizzle("xyzw") << 4)
                 | (nTypeConstantBuffer << 12) | nTwoIndices;
             Emit(out, nOpDclConstantBuffer, { { nOperand, nFilterSlot, 1 } });
-            nTempsAt = out.size() + 1;
+            Emit(out, nOpDclTemps, { { nFree + nScratchTemps } });
+            continue;
+        }
+
+        if (nTap == taps.size() || taps[nTap] != k)
+        {
+            out.insert(out.end(), t.begin() + in.nAt, t.begin() + in.nAt + in.nLength);
+            continue;
         }
 
         Tap tap;
-        const bool bKernelTap = nOpcode == nOpSampleCmpLevelZero && (t[i] & nExtended) && nTempsAt != 0
-            && IsKernelOffset(t[i + 1], tap.offset);
-        if (bKernelTap)
-        {
-            if (!ReadTap(t, i, tap))
-                return false;
+        if (!ReadTap(t, in.nAt, tap) || !IsKernelOffset(t[in.nAt + 1], tap.offset))
+            return false;
 
-            const uint32_t nFree = out[nTempsAt];
-            EmitTap(out, tap, nFree, nFree + 1, nFree + 2);
-            nTaps++;
-        }
-        else
-        {
-            out.insert(out.end(), t.begin() + i, t.begin() + i + nLength);
-        }
-        i += nLength;
+        const bool bBlend = blended[nTap / nKernelTaps];
+        if (bBlend && nTap % nKernelTaps == 0)
+            EmitCascadeBlend(out, r);
+        EmitTap(out, tap, bBlend, r);
+        nTap++;
     }
 
-    if (nTaps == 0)
-        return false;
-
-    out[nTempsAt] += 3;
     out[1] = static_cast<uint32_t>(out.size());
     return true;
+}
+
+// The lighting buffer's slot from the reflection chunk, none when the shader carries no reflection.
+static uint32_t FindLightingSlot(const std::vector<uint8_t>& v)
+{
+    const uint32_t nChunks = Read32(v, nChunkCountOffset);
+    for (uint32_t c = 0; c < nChunks; c++)
+    {
+        const uint32_t nChunk = Read32(v, nChunkTableOffset + c * 4);
+        if (nChunk + 8 + nRdefResourceTable + 4 > v.size() || std::memcmp(v.data() + nChunk, "RDEF", 4) != 0)
+            continue;
+
+        const size_t nData = nChunk + 8;
+        const size_t nEnd = nData + Read32(v, nChunk + 4);
+        const uint32_t nBindings = Read32(v, nData + nRdefResourceCount);
+        const size_t nTable = nData + Read32(v, nData + nRdefResourceTable);
+        for (uint32_t b = 0; b < nBindings; b++)
+        {
+            const size_t nBinding = nTable + b * nRdefBindingSize;
+            if (nBinding + nRdefBindingSize > nEnd)
+                return nNoSlot;
+
+            const size_t nName = nData + Read32(v, nBinding);
+            const bool bNameFits = nName + sizeof(szLightingBuffer) <= nEnd;
+            if (!bNameFits || Read32(v, nBinding + nRdefBindingType) != nBindingConstantBuffer)
+                continue;
+            if (std::memcmp(v.data() + nName, szLightingBuffer, sizeof(szLightingBuffer)) == 0)
+                return Read32(v, nBinding + nRdefBindingSlot);
+        }
+    }
+    return nNoSlot;
 }
 
 static bool RewriteKernel(const void* pCode, size_t nSize, std::vector<uint8_t>& vOut)
@@ -470,7 +857,7 @@ static bool RewriteKernel(const void* pCode, size_t nSize, std::vector<uint8_t>&
         std::memcpy(program.data(), vIn.data() + nChunk + 8, program.size() * 4);
 
         Tokens rewritten;
-        if (!RewriteProgram(program, rewritten))
+        if (!RewriteProgram(program, FindLightingSlot(vIn), rewritten))
             return false;
 
         const auto nNewBytes = static_cast<uint32_t>(rewritten.size() * 4);
