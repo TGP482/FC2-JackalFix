@@ -41,6 +41,15 @@ static constexpr size_t nTileScaleV = 5;
 static constexpr size_t nTileOffsetU = 12;
 static constexpr size_t nTileOffsetV = 13;
 
+// CSingleSliceCSMParameterProvider per slice from renderer +6A40h. The far slice's TexelScale.y is the u below
+// which its single slice receivers (grass) count a pixel as outside the slice, with a dirty bit to reupload it.
+static constexpr uintptr_t nFarSliceProvider = 0x6A48;
+static constexpr uintptr_t nProviderDirtyMask = 0x64;
+static constexpr uintptr_t nProviderDirtyBit = 0x68;
+static constexpr uintptr_t nProviderTexelScaleY = 0x74;
+static constexpr float fRowFarSliceStart = 2.0f / 3.0f;
+static constexpr float fGridFarSliceStart = 0.5f;
+
 static std::atomic<int32_t> nShadowResolution{ 2048 };
 
 // The sun cascade size this frame, 0 until the first sun shadow pass.
@@ -57,6 +66,13 @@ static SafetyHookMid CascadeSizeHook{};
 static SafetyHookMid TargetSizeHook{};
 static SafetyHookMid SliceViewportHook{};
 static SafetyHookMid SliceTileHook{};
+static SafetyHookMid SliceRendererHook{};
+static SafetyHookInline SliceFadeHook{};
+
+static uintptr_t nSliceRenderer = 0;
+
+// Sun cascades laid out 2x2 this frame.
+static bool bGridActive = false;
 
 // Slice size of the 2x2 grid this iteration, 0 for the stock row.
 static uint32_t nGridSlice = 0;
@@ -69,6 +85,18 @@ static uint32_t* At(uintptr_t nBase, uintptr_t nOffset)
 static float* AtFloat(uintptr_t nBase, uintptr_t nOffset)
 {
     return reinterpret_cast<float*>(nBase + nOffset);
+}
+
+// Grid tile of each slice. The far slice sits top right: the grass test only checks u, which still catches the
+// slice to its left, and the tile below it stays empty.
+static uint32_t TileColumn(uint32_t nSlice)
+{
+    return nSlice == 2 ? 1 : 0;
+}
+
+static uint32_t TileRow(uint32_t nSlice)
+{
+    return nSlice == 1 ? 1 : 0;
 }
 
 // D3D10 tops out at 8192 a side, so a row of three past 2730 is laid out 2x2 instead. D3D9 keeps the
@@ -84,6 +112,28 @@ static uint32_t GridSlice(uintptr_t nGroup, uintptr_t nLight)
     return *At(nGroup, nGroupMapHeight);
 }
 
+// FUN_10383A10, which builds the slice providers. ECX = renderer.
+static void LatchSliceRenderer(SafetyHookContext& regs)
+{
+    nSliceRenderer = regs.ecx;
+}
+
+static void UpdateFarSliceStart(bool bGrid)
+{
+    const auto nProvider = nSliceRenderer ? *At(nSliceRenderer, nFarSliceProvider) : 0;
+    if (nProvider == 0)
+        return;
+
+    const float fStart = bGrid ? fGridFarSliceStart : fRowFarSliceStart;
+    auto* pStart = AtFloat(nProvider, nProviderTexelScaleY);
+    if (*pStart == fStart)
+        return;
+
+    *pStart = fStart;
+    auto* pDirty = *reinterpret_cast<uint64_t**>(nProvider + nProviderDirtyMask);
+    *pDirty |= 1ull << *reinterpret_cast<const uint8_t*>(nProvider + nProviderDirtyBit);
+}
+
 // FUN_103AE000, sun branch, after the stock size is stored. EDI = group.
 static void SetCascadeSize(SafetyHookContext& regs)
 {
@@ -94,6 +144,31 @@ static void SetCascadeSize(SafetyHookContext& regs)
         *At(regs.edi, nGroupMapHeight) = nSize;
     }
     nSunCascade.store(*At(regs.edi, nGroupMapHeight), std::memory_order_relaxed);
+
+    const bool bD3D10 = pPlatform != nullptr && *pPlatform == nPlatformD3D10;
+    bGridActive = bD3D10 && *At(regs.edi, nGroupMapWidth) > D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    UpdateFarSliceStart(bGridActive);
+}
+
+// FUN_103821D0, the slice's SingleSliceShadowFadeScaleOffset: fade = max|uv * xy + zw|, built for the row where
+// slice i spans u i/3 to (i+1)/3 and all of v. Its grid tile is half of each, so the uv is mapped back first.
+static void __fastcall SetSliceFade(uintptr_t nRenderer, uintptr_t, uint32_t nSlice, const float* pFade)
+{
+    if (!bGridActive || nSlice >= nSunCascades)
+        return SliceFadeHook.thiscall<void>(nRenderer, nSlice, pFade);
+
+    const auto fSlice = static_cast<float>(nSlice);
+    const auto fColumn = static_cast<float>(TileColumn(nSlice));
+    const auto fRow = static_cast<float>(TileRow(nSlice));
+    // The setter loads it with MOVAPS.
+    alignas(16) const float Fade[4]
+    {
+        pFade[0] / 1.5f,
+        pFade[1] * 2.0f,
+        pFade[2] + pFade[0] * (fSlice - fColumn) / 3.0f,
+        pFade[3] - pFade[1] * fRow,
+    };
+    SliceFadeHook.thiscall<void>(nRenderer, nSlice, Fade);
 }
 
 // FUN_103A9FE0, the group's target size just loaded. EAX = group, EBX width, EDX height.
@@ -122,8 +197,8 @@ static void SetSliceViewport(SafetyHookContext& regs)
 
     *At(regs.esp, nFrameViewportWidth) = nGridSlice;
     *At(regs.esp, nFrameViewportHeight) = nGridSlice;
-    *At(regs.esp, nFrameViewportX) = (regs.ebx & 1) * nGridSlice;
-    *At(regs.esp, nFrameViewportY) = (regs.ebx >> 1) * nGridSlice;
+    *At(regs.esp, nFrameViewportX) = TileColumn(regs.ebx) * nGridSlice;
+    *At(regs.esp, nFrameViewportY) = TileRow(regs.ebx) * nGridSlice;
 }
 
 // Stock tile is a 1/3 wide column at i/3. ECX = tile matrix, EBX = slice index.
@@ -135,8 +210,8 @@ static void SetSliceTile(SafetyHookContext& regs)
     auto* pTile = reinterpret_cast<float*>(regs.ecx);
     pTile[nTileScaleU] = 0.5f;
     pTile[nTileScaleV] *= 0.5f;
-    pTile[nTileOffsetU] = static_cast<float>(regs.ebx & 1) * 0.5f;
-    pTile[nTileOffsetV] += static_cast<float>(regs.ebx >> 1) * 0.5f;
+    pTile[nTileOffsetU] = static_cast<float>(TileColumn(regs.ebx)) * 0.5f;
+    pTile[nTileOffsetV] += static_cast<float>(TileRow(regs.ebx)) * 0.5f;
 }
 
 class ShadowResolution
@@ -163,6 +238,12 @@ public:
 
             if (auto* p = dunia_find("8D 8C 24 34 02 00 00 89 94 24 68 02 00 00 E8", 14))
                 SliceTileHook = safetyhook::create_mid(p, SetSliceTile);
+
+            if (auto* p = dunia_find("0F 28 44 24 18 56 57 89 4C 24 1C", 7))
+                SliceRendererHook = safetyhook::create_mid(p, LatchSliceRenderer);
+
+            if (auto* p = dunia_find("55 8B EC 83 E4 F0 8B 45 08 83 EC 08 56 8B B4 81 40 6A 00 00 0F B6 8E D8 00 00 00"))
+                SliceFadeHook = safetyhook::create_inline(p, SetSliceFade);
         };
     }
 } ShadowResolution;

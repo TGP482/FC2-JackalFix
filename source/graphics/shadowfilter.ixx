@@ -713,6 +713,10 @@ static bool FindCascadeInputs(const Tokens& t, const std::vector<Instruction>& p
     return true;
 }
 
+// Kernels in the last rewritten receiver and how many of them blend.
+static uint32_t nLastKernels = 0;
+static uint32_t nLastBlended = 0;
+
 // Rewrites the shader program's kernel taps. False leaves the shader as the game made it.
 static bool RewriteProgram(const Tokens& t, uint32_t nLightingSlot, Tokens& out)
 {
@@ -749,10 +753,13 @@ static bool RewriteProgram(const Tokens& t, uint32_t nLightingSlot, Tokens& out)
     const size_t nKernelTaps = std::size(StockKernel);
     std::vector<ScratchCopy> copies;
     std::vector<bool> blended(taps.size() / nKernelTaps + 1, false);
+    nLastKernels = static_cast<uint32_t>(taps.size() / nKernelTaps);
+    nLastBlended = 0;
     for (size_t g = 0; bCascades && g + nKernelTaps <= taps.size(); g += nKernelTaps)
     {
         const size_t nFloor = g == 0 ? 0 : taps[g - 1] + 1;
         blended[g / nKernelTaps] = FindCascadeInputs(t, program, taps[g], nFloor, r.next, copies);
+        nLastBlended += blended[g / nKernelTaps] ? 1 : 0;
     }
 
     out.assign(t.begin(), t.begin() + 2);
@@ -902,6 +909,11 @@ static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const 
     if (RewriteKernel(pCode, nSize, vPatched))
     {
         const auto hr = CreatePixelShaderHook.stdcall<HRESULT>(pDevice, vPatched.data(), vPatched.size(), ppShader);
+        uint32_t nChecksum;
+        std::memcpy(&nChecksum, static_cast<const uint8_t*>(pCode) + nChecksumOffset, sizeof(nChecksum));
+        LogInfo("Shadow filter: ps {} checksum {:08X} kernels {} blended {} hr {:08X}",
+                static_cast<void*>(ppShader ? *ppShader : nullptr), nChecksum, nLastKernels, nLastBlended,
+                static_cast<uint32_t>(hr));
         if (SUCCEEDED(hr))
             return hr;
     }

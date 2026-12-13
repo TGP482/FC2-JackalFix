@@ -6,6 +6,8 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <d3d9.h>
@@ -734,12 +736,49 @@ static void LogPixelConstants(ID3D10Device* pDevice)
     SafeRelease(pBuffer);
 }
 
-// NewLightingDataProvider's cascade registers 14 to 24, from whichever of the first three slots holds it.
+// Grass vertex $Globals (368 bytes) registers 5 to 17: slice index, mask, texel scale, single slice matrices, fades.
+static void LogSliceConstants(ID3D10Device* pDevice)
+{
+    static constexpr UINT nGrassGlobalsSize = 368;
+    static constexpr UINT nFirst = 5 * 16;
+    static constexpr UINT nBytes = 13 * 16;
+
+    ID3D10Buffer* pBuffer = nullptr;
+    pDevice->VSGetConstantBuffers(0, 1, &pBuffer);
+    D3D10_BUFFER_DESC globals{};
+    if (pBuffer)
+        pBuffer->GetDesc(&globals);
+
+    D3D10_BUFFER_DESC desc{};
+    desc.ByteWidth = nBytes;
+    desc.Usage = D3D10_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+
+    ID3D10Buffer* pStaging = nullptr;
+    if (globals.ByteWidth == nGrassGlobalsSize && SUCCEEDED(pDevice->CreateBuffer(&desc, nullptr, &pStaging)))
+    {
+        D3D10_BOX box{ nFirst, 0, 0, nFirst + nBytes, 1, 1 };
+        pDevice->CopySubresourceRegion(pStaging, 0, 0, 0, 0, pBuffer, 0, &box);
+        float* pValues = nullptr;
+        if (SUCCEEDED(pStaging->Map(D3D10_MAP_READ, 0, reinterpret_cast<void**>(&pValues))))
+        {
+            fprintf(pLog, " slice");
+            for (UINT i = 0; i < nBytes / 4; i++)
+                fprintf(pLog, " %g", pValues[i]);
+            pStaging->Unmap();
+        }
+    }
+
+    SafeRelease(pStaging);
+    SafeRelease(pBuffer);
+}
+
+// NewLightingDataProvider's shadow registers 7 to 24, from whichever of the first three slots holds it.
 static void LogCascadeConstants(ID3D10Device* pDevice)
 {
     static constexpr UINT nLightingSize = 400;
-    static constexpr UINT nFirst = 14 * 16;
-    static constexpr UINT nBytes = 11 * 16;
+    static constexpr UINT nFirst = 7 * 16;
+    static constexpr UINT nBytes = 18 * 16;
 
     ID3D10Buffer* pBuffers[3]{};
     pDevice->PSGetConstantBuffers(0, 3, pBuffers);
@@ -814,6 +853,36 @@ static void LogOutputStates(ID3D10Device* pDevice, ID3D10Resource* pTarget)
     SafeRelease(pBlend);
 }
 
+// Bytecode of every shader created since the device appeared, so a capture can save the ones it draws with.
+static std::mutex CodeLock;
+static std::unordered_map<void*, std::vector<uint8_t>> ShaderCode;
+
+static void RememberCode(void* pShader, const void* pCode, SIZE_T nSize)
+{
+    const auto* pBytes = static_cast<const uint8_t*>(pCode);
+    std::lock_guard lock(CodeLock);
+    ShaderCode[pShader].assign(pBytes, pBytes + nSize);
+}
+
+static void SaveCode(const char* szKind, void* pShader)
+{
+    if (!pShader || !SavedShaders.insert(pShader).second)
+        return;
+
+    std::lock_guard lock(CodeLock);
+    const auto it = ShaderCode.find(pShader);
+    if (it == ShaderCode.end())
+        return;
+
+    char szName[48];
+    snprintf(szName, sizeof(szName), "%s_%p.dxbc", szKind, pShader);
+    if (FILE* f = _wfopen((CaptureDir / szName).c_str(), L"wb"))
+    {
+        fwrite(it->second.data(), 1, it->second.size(), f);
+        fclose(f);
+    }
+}
+
 static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, uint32_t nInstances)
 {
     ID3D10RenderTargetView* pTargetView = nullptr;
@@ -823,6 +892,8 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     pDevice->OMGetRenderTargets(1, &pTargetView, &pDepthView);
     pDevice->VSGetShader(&pVertex);
     pDevice->PSGetShader(&pPixel);
+    SaveCode("vs", pVertex);
+    SaveCode("ps", pPixel);
 
     ID3D10Resource* pTarget = nullptr;
     if (pTargetView)
@@ -852,6 +923,7 @@ static void LogDraw(ID3D10Device* pDevice, const char* szKind, uint32_t nCount, 
     LogOutputStates(pDevice, pTarget);
     LogPixelConstants(pDevice);
     LogCascadeConstants(pDevice);
+    LogSliceConstants(pDevice);
     fputc('\n', pLog);
 
     SafeRelease(pTarget);
@@ -867,12 +939,35 @@ static constexpr size_t nDrawSlot = 9;
 static constexpr size_t nDrawIndexedInstancedSlot = 14;
 static constexpr size_t nDrawInstancedSlot = 15;
 static constexpr size_t nClearRenderTargetViewSlot = 35;
+static constexpr size_t nCreateVertexShaderSlot = 79;
+static constexpr size_t nCreatePixelShaderSlot = 82;
 
 static SafetyHookInline DrawIndexedHook{};
 static SafetyHookInline DrawHook{};
 static SafetyHookInline DrawIndexedInstancedHook{};
 static SafetyHookInline DrawInstancedHook{};
 static SafetyHookInline ClearRenderTargetViewHook{};
+static SafetyHookInline CreateVertexShaderHook{};
+static SafetyHookInline CreatePixelShaderHook{};
+
+// Hooked after the shadow filter's, so this sees the game's own bytecode.
+static HRESULT STDMETHODCALLTYPE CreateVertexShader(ID3D10Device* pDevice, const void* pCode, SIZE_T nSize,
+                                                   ID3D10VertexShader** ppShader)
+{
+    const auto hr = CreateVertexShaderHook.stdcall<HRESULT>(pDevice, pCode, nSize, ppShader);
+    if (SUCCEEDED(hr) && ppShader && *ppShader)
+        RememberCode(*ppShader, pCode, nSize);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE CreatePixelShader(ID3D10Device* pDevice, const void* pCode, SIZE_T nSize,
+                                                  ID3D10PixelShader** ppShader)
+{
+    const auto hr = CreatePixelShaderHook.stdcall<HRESULT>(pDevice, pCode, nSize, ppShader);
+    if (SUCCEEDED(hr) && ppShader && *ppShader)
+        RememberCode(*ppShader, pCode, nSize);
+    return hr;
+}
 
 static void __stdcall DrawIndexed(ID3D10Device* pDevice, UINT nCount, UINT nStart, INT nBase)
 {
@@ -926,6 +1021,8 @@ static void Install(ID3D10Device* pDevice)
     DrawIndexedInstancedHook = safetyhook::create_inline(ppVTable[nDrawIndexedInstancedSlot], DrawIndexedInstanced);
     DrawInstancedHook = safetyhook::create_inline(ppVTable[nDrawInstancedSlot], DrawInstanced);
     ClearRenderTargetViewHook = safetyhook::create_inline(ppVTable[nClearRenderTargetViewSlot], ClearRenderTargetView);
+    CreateVertexShaderHook = safetyhook::create_inline(ppVTable[nCreateVertexShaderSlot], CreateVertexShader);
+    CreatePixelShaderHook = safetyhook::create_inline(ppVTable[nCreatePixelShaderSlot], CreatePixelShader);
 }
 
 static void FrameEnd(ID3D10Device* pDevice, IDXGISwapChain* pSwapChain)
