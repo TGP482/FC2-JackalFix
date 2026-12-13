@@ -19,6 +19,7 @@ static constexpr int32_t nMissionStateStarted = 1;
 static constexpr ptrdiff_t nResolveGuardOperand = 0x14;
 static constexpr ptrdiff_t nManagerInEax = 0x36;
 static constexpr uintptr_t nBuddiesGuardRva = 0x164A474;
+static constexpr uintptr_t nBuddiesGuardRvaGog = 0x1599854;
 
 // __fastcall on CBuddiesManager, no stack arguments.
 using SetDefenceRevesalBetrayedBuddies_t = void(__fastcall*)(void*, void*);
@@ -138,7 +139,8 @@ public:
                 "56 8B 74 24 08 56 E8 ? ? ? ? 83 C4 04 85 C0 75 47 39 05 ? ? ? ? 57 8B 3D ? ? ? ? "
                 "75 07 33 C9 E8 ? ? ? ? 6A 01 68 ? ? ? ? 8B CF E8 ? ? ? ?");
 
-            const auto nBuddiesGuard = reinterpret_cast<uintptr_t>(hDunia) + nBuddiesGuardRva;
+            const auto nBuddiesGuardOffset = ByBuild(nBuddiesGuardRva, nBuddiesGuardRvaGog);
+            const auto nBuddiesGuard = reinterpret_cast<uintptr_t>(hDunia) + nBuddiesGuardOffset;
 
             void* pGetBuddies = nullptr;
             for (size_t i = 0; i < buddiesPattern.size(); ++i)
