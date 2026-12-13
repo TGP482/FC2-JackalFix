@@ -133,6 +133,9 @@ static constexpr size_t nCounterSetToMaxSlot = 0x20 / sizeof(void*);
 
 static constexpr ptrdiff_t nVehicleRefBlock = 0x08;
 
+// ApplyHealthDamage's damage relative to ESP at its first instruction, past the return address.
+static constexpr uintptr_t nHealthDamageArgument = 0x04;
+
 // Angle triples here are (pitch, roll, yaw).
 static constexpr size_t nAnglePitch = 0;
 
@@ -1126,7 +1129,7 @@ static void FeedCameraInput(void* pCamera)
 static SafetyHookInline SaveDiamondPropertyHook{};
 static SafetyHookInline GameSignalHook{};
 static SafetyHookInline FreeCameraUpdateHook{};
-static SafetyHookInline VehicleHealthDamageHook{};
+static SafetyHookMid VehicleHealthDamageHook{};
 static SafetyHookInline VehicleStimPartsHook{};
 static SafetyHookInline ItemConsumeHook{};
 
@@ -1163,13 +1166,12 @@ static int32_t __fastcall ItemConsume(void* pPool, void* pEdx, int32_t nAmount)
 }
 
 // CVehiclePhysComponent::ApplyHealthDamage, the one place vehicle health is written. Zero passed
-// rather than the call skipped, so the health ratio at +0x90 is still recomputed.
-static void __fastcall VehicleHealthDamage(void* pComponent, void* pEdx, float fDamage)
+// rather than the call skipped, so the health ratio at +0x90 is still recomputed. A mid hook, as
+// the part stim keeps its damage flags in AL across this call, the explosion among them.
+static void VehicleHealthDamage(SafetyHookContext& regs)
 {
-    if (VehicleIsProtected(pComponent))
-        fDamage = 0.0f;
-
-    VehicleHealthDamageHook.fastcall(pComponent, pEdx, fDamage);
+    if (VehicleIsProtected(reinterpret_cast<void*>(regs.ecx)))
+        *reinterpret_cast<float*>(regs.esp + nHealthDamageArgument) = 0.0f;
 }
 
 // CVehiclePhysComponent::ApplyStimToParts, part breakage. Safe to skip: both callers ignore the
@@ -1611,7 +1613,7 @@ static void InstallVehicleProtection()
     // Both bytes are recomputed every physics step, so clearing them does not hold.
     auto vehicleDamagePattern = dunia_pattern("80 B9 02 01 00 00 00 0F 57 C9 74 2C 80 B9 06 01 00 00 00");
     if (!vehicleDamagePattern.empty())
-        VehicleHealthDamageHook = safetyhook::create_inline(vehicleDamagePattern.get_first(), VehicleHealthDamage);
+        VehicleHealthDamageHook = safetyhook::create_mid(vehicleDamagePattern.get_first(), VehicleHealthDamage);
 
     // CVehiclePhysComponent::ApplyStimToParts.
     auto vehicleStimPattern = dunia_pattern("55 8B EC 83 E4 F0 81 EC B4 00 00 00 53 56 57 8B 7D 08 85 FF 8B D9 0F 84 AA 00 00 00");
