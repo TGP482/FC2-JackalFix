@@ -108,6 +108,7 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 - Fixed an issue where road textures would break when increasing the LodScale config.
 - Fixed an issue where foliage flickered in and out of existence at higher geometry draw distances.
 - Fixed an issue where grass was shorter and missing its seed heads in DX10.
+- Fixed an issue where sun shadows had a harsh cut off between shadow cascades, the edge of each cascade now blends smoothly into the next.
 - Fixed various HUD and menu UI elements being stretched in widescreen and ultrawide, in addition to restoring console HUD offsets.
 <div align="center">
   <table>
